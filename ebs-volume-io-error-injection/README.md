@@ -109,10 +109,11 @@ Measured in December 2026 in us-east-1 on `r8g.medium` instances with Amazon Lin
 | `volume-detach` | Multi-AZ | ext4, `errors=remount-ro` | 0.6 to 0.7 s | `EIO` on every write. The volume stayed ready to fail over, and a later `FailoverVolumes` succeeded |
 | `volume-detach` | Single-AZ | XFS | 0.6 s | `EIO` on every write. XFS shut down |
 | `volume-failover` | Multi-AZ | ext4, `errors=remount-ro` | 1.3 to 1.4 s | `EREMOTEIO` for about 5 seconds, then `EROFS` after ext4 remounted read-only |
-| `volume-failover` | Multi-AZ | XFS | 1.4 s | `EREMOTEIO` for about 1 second, then `EIO` after XFS shut down |
+| `volume-failover` | Multi-AZ | XFS | 1.4 s | `EREMOTEIO` for 1 to 12 seconds, then `EIO` after XFS shut down |
 
 Additional observations:
 
+* Writes that are not synced do not show the fault at once. A buffered write without `fsync` kept returning success for 5 to 12 seconds after the fault, until the file system went read-only or shut down. Writes with `fsync`, `fdatasync`, `O_DSYNC` or `O_DIRECT` failed on the first attempt. Use a synced write in your health check.
 * No write stalled in any run. The probe logged no write that exceeded its 1,000 ms deadline, and failed writes returned their error within milliseconds.
 * After a failover, the kernel on the previous writer logged `critical target error` with NVMe status `sc 0x82` for each rejected I/O. Reads from the standby attachment fail with `EREMOTEIO` as well.
 * `DescribeVolumes` showed the Availability Zones swapped 1.4 to 2.5 seconds after the `FailoverVolumes` call. The instance in the new active Availability Zone mounted the volume and found the last acknowledged probe write.
