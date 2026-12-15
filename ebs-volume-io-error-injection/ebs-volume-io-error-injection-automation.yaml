@@ -1,0 +1,518 @@
+schemaVersion: '0.3'
+description: 'Inject a volume-level fault into an Amazon EBS volume (single-AZ or Multi-AZ) so that the instance writing to it receives real storage errors, then restore the volume.'
+assumeRole: 'arn:aws:iam::{{ global:ACCOUNT_ID }}:role/EbsVolumeIoErrorInjection-SSM-Automation-Role'
+
+parameters:
+  VolumeId:
+    type: String
+    description: 'ID of the EBS volume to inject the fault into. The volume and the instance it is attached to must have the tag FIS-Ready=True.'
+    allowedPattern: '^vol-[0-9a-f]{8,17}$'
+
+  FaultType:
+    type: String
+    description: 'volume-detach force-detaches the volume from the instance that writes to it (single-AZ and Multi-AZ volumes). volume-failover fails a Multi-AZ volume over to its standby Availability Zone, which leaves the previous writer on the standby replica.'
+    default: 'volume-detach'
+    allowedValues:
+      - volume-detach
+      - volume-failover
+
+  DurationSeconds:
+    type: String
+    description: 'How long to hold the fault before the volume is restored, in seconds (10 to 3600).'
+    default: '120'
+    allowedPattern: '^([1-9][0-9]|[1-9][0-9]{2}|[1-2][0-9]{3}|3[0-5][0-9]{2}|3600)$'
+
+  RestoreAfter:
+    type: String
+    description: 'true reattaches the volume (volume-detach) or fails it back (volume-failover) after the duration. Set to false when your own automation takes over the volume during the experiment.'
+    default: 'true'
+    allowedValues:
+      - 'true'
+      - 'false'
+
+  MountPoint:
+    type: String
+    description: 'Optional. Mount point of the volume on the writer instance. When set, a write probe records what the application would see (errno, stalls, timings). Leave empty to skip the probe.'
+    default: ''
+    allowedPattern: '^$|^/[A-Za-z0-9_./-]{1,200}$'
+
+  ProbeIntervalMs:
+    type: String
+    description: 'Interval between probe writes in milliseconds.'
+    default: '200'
+    allowedPattern: '^[1-9][0-9]{1,4}$'
+
+  ProbeDeadlineMs:
+    type: String
+    description: 'A probe write that has not completed after this many milliseconds is logged as a stall.'
+    default: '1000'
+    allowedPattern: '^[1-9][0-9]{2,5}$'
+
+outputs:
+  - ValidateTarget.Summary
+  - InjectFault.Result
+  - RestoreVolume.Result
+  - CollectProbeResults.Output
+
+mainSteps:
+  - name: ValidateTarget
+    description: 'Check the volume, find the instance that writes to it and record the state to restore.'
+    action: aws:executeScript
+    timeoutSeconds: 120
+    onFailure: Abort
+    inputs:
+      Runtime: python3.11
+      Handler: handler
+      InputPayload:
+        VolumeId: '{{ VolumeId }}'
+        FaultType: '{{ FaultType }}'
+        MountPoint: '{{ MountPoint }}'
+      Script: |
+        import re
+        import urllib.error
+        import urllib.parse
+        import urllib.request
+        import xml.etree.ElementTree as ET
+
+        import boto3
+        from botocore.auth import SigV4Auth
+        from botocore.awsrequest import AWSRequest
+
+
+        def ec2_query(action, params):
+            # The Multi-AZ volume fields and APIs are newer than the SDK in the
+            # Automation runtime, so this calls the EC2 Query API directly.
+            session = boto3.session.Session()
+            url = session.client('ec2').meta.endpoint_url + '/'
+            body = urllib.parse.urlencode(dict(params, Action=action, Version='2016-11-15'))
+            request = AWSRequest(method='POST', url=url, data=body,
+                                 headers={'Content-Type': 'application/x-www-form-urlencoded; charset=utf-8'})
+            SigV4Auth(session.get_credentials().get_frozen_credentials(), 'ec2', session.region_name).add_auth(request)
+            http = urllib.request.Request(url, data=body.encode(), headers=dict(request.headers), method='POST')
+            try:
+                with urllib.request.urlopen(http, timeout=30) as response:
+                    text = response.read().decode()
+            except urllib.error.HTTPError as error:
+                raise RuntimeError('%s failed: %s' % (action, error.read().decode()[:500]))
+            return ET.fromstring(re.sub(r' xmlns="[^"]+"', '', text, count=1))
+
+
+        def handler(events, context):
+            volume_id = events['VolumeId']
+            fault = events['FaultType']
+            volume = ec2_query('DescribeVolumes', {'VolumeId.1': volume_id}).find('volumeSet/item')
+            if volume is None:
+                raise RuntimeError('Volume %s not found' % volume_id)
+            tags = {t.findtext('key'): t.findtext('value') for t in volume.findall('tagSet/item')}
+            if tags.get('FIS-Ready') != 'True':
+                raise RuntimeError('Volume %s does not have the tag FIS-Ready=True' % volume_id)
+
+            active_az = volume.findtext('availabilityZone')
+            multi_az = volume.find('multiAvailabilityZoneConfiguration')
+            is_multi_az = multi_az is not None
+            standby_az = multi_az.findtext('standbyAvailabilityZoneSet/item/availabilityZone') if is_multi_az else ''
+
+            ec2 = boto3.client('ec2')
+            writers = []
+            for attachment in volume.findall('attachmentSet/item'):
+                if attachment.findtext('status') != 'attached':
+                    continue
+                instance_id = attachment.findtext('instanceId')
+                instance = ec2.describe_instances(InstanceIds=[instance_id])['Reservations'][0]['Instances'][0]
+                if instance['Placement']['AvailabilityZone'] == active_az:
+                    writers.append((instance, attachment.findtext('device')))
+            if len(writers) != 1:
+                raise RuntimeError('Expected exactly one instance attached to %s in its active Availability Zone %s, found %d'
+                                   % (volume_id, active_az, len(writers)))
+            instance, device = writers[0]
+            if instance.get('RootDeviceName') == device:
+                raise RuntimeError('Volume %s is the root volume of %s. Root volumes are not supported.'
+                                   % (volume_id, instance['InstanceId']))
+            if instance['State']['Name'] != 'running':
+                raise RuntimeError('Instance %s is not running' % instance['InstanceId'])
+
+            readiness = ''
+            if is_multi_az:
+                details = ec2_query('DescribeVolumeStatus', {'VolumeId.1': volume_id}).find(
+                    'volumeStatusSet/item/multiAvailabilityZoneStatusDetails')
+                readiness = details.findtext('failoverReadiness') if details is not None else 'unknown'
+            if fault == 'volume-failover':
+                if not is_multi_az:
+                    raise RuntimeError('FaultType volume-failover needs a Multi-AZ volume. %s is a single-AZ volume.' % volume_id)
+                if readiness != 'ready':
+                    raise RuntimeError('Volume %s is not ready to fail over (FailoverReadiness=%s)' % (volume_id, readiness))
+
+            summary = 'volume=%s multiAz=%s activeAz=%s standbyAz=%s writer=%s device=%s failoverReadiness=%s' % (
+                volume_id, is_multi_az, active_az, standby_az or '-', instance['InstanceId'], device, readiness or '-')
+            return {'WriterInstanceId': instance['InstanceId'], 'Device': device, 'ActiveAz': active_az,
+                    'IsMultiAz': str(is_multi_az).lower(), 'ProbeEnabled': 'true' if events.get('MountPoint') else 'false',
+                    'Summary': summary}
+    outputs:
+      - Name: WriterInstanceId
+        Selector: $.Payload.WriterInstanceId
+        Type: String
+      - Name: Device
+        Selector: $.Payload.Device
+        Type: String
+      - Name: ActiveAz
+        Selector: $.Payload.ActiveAz
+        Type: String
+      - Name: IsMultiAz
+        Selector: $.Payload.IsMultiAz
+        Type: String
+      - Name: ProbeEnabled
+        Selector: $.Payload.ProbeEnabled
+        Type: String
+      - Name: Summary
+        Selector: $.Payload.Summary
+        Type: String
+
+  - name: ChooseProbe
+    description: 'Run the write probe only when MountPoint is set.'
+    action: aws:branch
+    inputs:
+      Choices:
+        - NextStep: StartProbe
+          Variable: '{{ ValidateTarget.ProbeEnabled }}'
+          StringEquals: 'true'
+      Default: InjectFault
+
+  - name: StartProbe
+    description: 'Start a write probe on the writer instance.'
+    action: aws:runCommand
+    timeoutSeconds: 120
+    onFailure: Abort
+    nextStep: InjectFault
+    inputs:
+      DocumentName: AWS-RunShellScript
+      InstanceIds:
+        - '{{ ValidateTarget.WriterInstanceId }}'
+      Parameters:
+        executionTimeout: '60'
+        commands:
+          - |
+            #!/bin/bash
+            set -u
+            MOUNT='{{ MountPoint }}'
+            VOLUME='{{ VolumeId }}'
+            INTERVAL='{{ ProbeIntervalMs }}'
+            DEADLINE='{{ ProbeDeadlineMs }}'
+            STATE=/var/lib/fis-ebs-io-error
+            LOG=/var/log/fis-ebs-io-error-probe.log
+            log() { echo "[$(date -u '+%Y-%m-%d %H:%M:%S')] $*"; }
+
+            if [ -f "$STATE/marker" ]; then
+              log "ERROR: a probe from another experiment is already running ($STATE/marker exists)."
+              exit 1
+            fi
+            if ! command -v python3 >/dev/null 2>&1; then
+              log "ERROR: python3 is required for the write probe."
+              exit 1
+            fi
+            if ! mountpoint -q "$MOUNT"; then
+              log "ERROR: $MOUNT is not a mount point."
+              exit 1
+            fi
+            SOURCE=$(findmnt -n -o SOURCE --target "$MOUNT")
+            SERIALS=$(lsblk -s -n -o SERIAL "$SOURCE" 2>/dev/null | tr -d ' ')
+            WANT=$(echo "$VOLUME" | tr -d '-')
+            if ! echo "$SERIALS" | grep -qx "$WANT"; then
+              log "ERROR: $MOUNT ($SOURCE) is not on volume $VOLUME."
+              exit 1
+            fi
+            log "Probe target: $MOUNT on $SOURCE ($(findmnt -n -o FSTYPE,OPTIONS --target "$MOUNT"))"
+
+            mkdir -p "$STATE"
+            rm -f "$STATE/stop"
+            cat > "$STATE/probe.py" <<'PROBE'
+            import errno, os, sys, threading, time
+
+            mount, interval_ms, deadline_ms, log_path, stop_file = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4], sys.argv[5]
+            path = os.path.join(mount, '.fis-ebs-io-error-probe')
+            log = open(log_path, 'w', buffering=1)
+            state = dict(busy=False, start=0.0, seq=0)
+            lock = threading.Lock()
+
+            def emit(seq, result, detail, ms):
+                now = time.time()
+                stamp = time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime(now)) + '.%03dZ' % int((now % 1) * 1000)
+                log.write('%s seq=%d result=%s detail=%s ms=%d\n' % (stamp, seq, result, detail, ms))
+
+            def attempt(seq):
+                started = time.time()
+                try:
+                    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                    try:
+                        os.write(fd, b'%d\n' % seq)
+                        os.fsync(fd)
+                    finally:
+                        os.close(fd)
+                    emit(seq, 'OK', '-', (time.time() - started) * 1000)
+                except OSError as error:
+                    emit(seq, 'ERROR', errno.errorcode.get(error.errno, str(error.errno)), (time.time() - started) * 1000)
+                finally:
+                    with lock:
+                        state['busy'] = False
+
+            while not os.path.exists(stop_file):
+                with lock:
+                    busy, started, seq = state['busy'], state['start'], state['seq']
+                    if not busy:
+                        state['seq'] += 1
+                        state['busy'] = True
+                        state['start'] = time.time()
+                        threading.Thread(target=attempt, args=(state['seq'],), daemon=True).start()
+                if busy and (time.time() - started) * 1000 > deadline_ms:
+                    emit(seq, 'STALL', 'no-completion', (time.time() - started) * 1000)
+                time.sleep(interval_ms / 1000.0)
+            PROBE
+            date -u '+%Y-%m-%dT%H:%M:%SZ' > "$STATE/marker"
+            nohup setsid python3 "$STATE/probe.py" "$MOUNT" "$INTERVAL" "$DEADLINE" "$LOG" "$STATE/stop" >/dev/null 2>&1 &
+            sleep 3
+            if ! grep -q 'result=OK' "$LOG" 2>/dev/null; then
+              log "ERROR: the probe could not write to $MOUNT before the fault. Stopping."
+              touch "$STATE/stop"
+              rm -f "$STATE/marker"
+              exit 1
+            fi
+            log "Probe started: write and fsync every ${INTERVAL} ms, stall deadline ${DEADLINE} ms, log $LOG"
+
+  - name: InjectFault
+    description: 'Force-detach the volume from the writer instance, or fail the Multi-AZ volume over.'
+    action: aws:executeScript
+    timeoutSeconds: 300
+    onFailure: step:RestoreVolume
+    onCancel: step:RestoreVolume
+    inputs:
+      Runtime: python3.11
+      Handler: handler
+      InputPayload:
+        VolumeId: '{{ VolumeId }}'
+        FaultType: '{{ FaultType }}'
+        WriterInstanceId: '{{ ValidateTarget.WriterInstanceId }}'
+        ActiveAz: '{{ ValidateTarget.ActiveAz }}'
+      Script: |
+        import re
+        import time
+        import urllib.error
+        import urllib.parse
+        import urllib.request
+        import xml.etree.ElementTree as ET
+
+        import boto3
+        from botocore.auth import SigV4Auth
+        from botocore.awsrequest import AWSRequest
+
+
+        def ec2_query(action, params):
+            # The Multi-AZ volume fields and APIs are newer than the SDK in the
+            # Automation runtime, so this calls the EC2 Query API directly.
+            session = boto3.session.Session()
+            url = session.client('ec2').meta.endpoint_url + '/'
+            body = urllib.parse.urlencode(dict(params, Action=action, Version='2016-11-15'))
+            request = AWSRequest(method='POST', url=url, data=body,
+                                 headers={'Content-Type': 'application/x-www-form-urlencoded; charset=utf-8'})
+            SigV4Auth(session.get_credentials().get_frozen_credentials(), 'ec2', session.region_name).add_auth(request)
+            http = urllib.request.Request(url, data=body.encode(), headers=dict(request.headers), method='POST')
+            try:
+                with urllib.request.urlopen(http, timeout=30) as response:
+                    text = response.read().decode()
+            except urllib.error.HTTPError as error:
+                raise RuntimeError('%s failed: %s' % (action, error.read().decode()[:500]))
+            return ET.fromstring(re.sub(r' xmlns="[^"]+"', '', text, count=1))
+
+
+        def handler(events, context):
+            volume_id = events['VolumeId']
+            writer = events['WriterInstanceId']
+            active_az = events['ActiveAz']
+            ec2 = boto3.client('ec2')
+            started = time.time()
+            injected_at = time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime(started)) + '.%03dZ' % int((started % 1) * 1000)
+
+            if events['FaultType'] == 'volume-detach':
+                ec2.detach_volume(VolumeId=volume_id, InstanceId=writer, Force=True)
+                while time.time() - started < 240:
+                    attachments = ec2.describe_volumes(VolumeIds=[volume_id])['Volumes'][0]['Attachments']
+                    if not [a for a in attachments if a['InstanceId'] == writer]:
+                        return {'Result': 'Force-detached %s from %s at %s (detached after %.1f s)'
+                                          % (volume_id, writer, injected_at, time.time() - started)}
+                    time.sleep(1)
+                raise RuntimeError('Volume %s was still attached to %s after 240 s' % (volume_id, writer))
+
+            ec2_query('FailoverVolumes', {'VolumeId': volume_id, 'SourceActiveAvailabilityZone': active_az})
+            while time.time() - started < 240:
+                current = ec2.describe_volumes(VolumeIds=[volume_id])['Volumes'][0]['AvailabilityZone']
+                if current != active_az:
+                    return {'Result': 'Failed %s over from %s to %s at %s (Availability Zones swapped after %.1f s)'
+                                      % (volume_id, active_az, current, injected_at, time.time() - started)}
+                time.sleep(1)
+            raise RuntimeError('Volume %s did not fail over from %s within 240 s' % (volume_id, active_az))
+    outputs:
+      - Name: Result
+        Selector: $.Payload.Result
+        Type: String
+
+  - name: HoldFault
+    description: 'Keep the fault in place. Your own detection and failover automation is expected to act during this time.'
+    action: aws:sleep
+    onFailure: step:RestoreVolume
+    onCancel: step:RestoreVolume
+    inputs:
+      Duration: 'PT{{ DurationSeconds }}S'
+
+  - name: RestoreVolume
+    description: 'Reattach the volume or fail it back, unless the volume was moved during the experiment.'
+    action: aws:executeScript
+    timeoutSeconds: 420
+    onFailure: step:ChooseProbeResults
+    onCancel: step:ChooseProbeResults
+    inputs:
+      Runtime: python3.11
+      Handler: handler
+      InputPayload:
+        VolumeId: '{{ VolumeId }}'
+        FaultType: '{{ FaultType }}'
+        RestoreAfter: '{{ RestoreAfter }}'
+        WriterInstanceId: '{{ ValidateTarget.WriterInstanceId }}'
+        Device: '{{ ValidateTarget.Device }}'
+        ActiveAz: '{{ ValidateTarget.ActiveAz }}'
+      Script: |
+        import re
+        import time
+        import urllib.error
+        import urllib.parse
+        import urllib.request
+        import xml.etree.ElementTree as ET
+
+        import boto3
+        from botocore.auth import SigV4Auth
+        from botocore.awsrequest import AWSRequest
+
+
+        def ec2_query(action, params):
+            # The Multi-AZ volume fields and APIs are newer than the SDK in the
+            # Automation runtime, so this calls the EC2 Query API directly.
+            session = boto3.session.Session()
+            url = session.client('ec2').meta.endpoint_url + '/'
+            body = urllib.parse.urlencode(dict(params, Action=action, Version='2016-11-15'))
+            request = AWSRequest(method='POST', url=url, data=body,
+                                 headers={'Content-Type': 'application/x-www-form-urlencoded; charset=utf-8'})
+            SigV4Auth(session.get_credentials().get_frozen_credentials(), 'ec2', session.region_name).add_auth(request)
+            http = urllib.request.Request(url, data=body.encode(), headers=dict(request.headers), method='POST')
+            try:
+                with urllib.request.urlopen(http, timeout=30) as response:
+                    text = response.read().decode()
+            except urllib.error.HTTPError as error:
+                raise RuntimeError('%s failed: %s' % (action, error.read().decode()[:500]))
+            return ET.fromstring(re.sub(r' xmlns="[^"]+"', '', text, count=1))
+
+
+        def failover_readiness(volume_id):
+            details = ec2_query('DescribeVolumeStatus', {'VolumeId.1': volume_id}).find(
+                'volumeStatusSet/item/multiAvailabilityZoneStatusDetails')
+            return details.findtext('failoverReadiness') if details is not None else 'unknown'
+
+
+        def handler(events, context):
+            volume_id = events['VolumeId']
+            writer = events['WriterInstanceId']
+            original_az = events['ActiveAz']
+            ec2 = boto3.client('ec2')
+            volume = ec2.describe_volumes(VolumeIds=[volume_id])['Volumes'][0]
+            current_az = volume['AvailabilityZone']
+            attached = [a for a in volume['Attachments'] if a['InstanceId'] == writer]
+
+            if events['FaultType'] == 'volume-detach':
+                if attached:
+                    return {'Result': 'No restore needed: %s is attached to %s.' % (volume_id, writer)}
+                if events['RestoreAfter'] != 'true':
+                    return {'Result': 'RestoreAfter is false: %s was left detached from %s.' % (volume_id, writer)}
+                if current_az != original_az:
+                    return {'Result': 'Restore skipped: %s was failed over from %s to %s during the experiment, so it was not reattached to %s.'
+                                      % (volume_id, original_az, current_az, writer)}
+                ec2.attach_volume(VolumeId=volume_id, InstanceId=writer, Device=events['Device'])
+                started = time.time()
+                while time.time() - started < 300:
+                    attachments = ec2.describe_volumes(VolumeIds=[volume_id])['Volumes'][0]['Attachments']
+                    if [a for a in attachments if a['InstanceId'] == writer and a['State'] == 'attached']:
+                        return {'Result': 'Reattached %s to %s as %s. Unmount the old mount, run a file system check and mount the volume again.'
+                                          % (volume_id, writer, events['Device'])}
+                    time.sleep(2)
+                raise RuntimeError('Volume %s did not reach the attached state on %s within 300 s' % (volume_id, writer))
+
+            if current_az == original_az:
+                return {'Result': 'No restore needed: the active Availability Zone of %s is %s.' % (volume_id, original_az)}
+            if events['RestoreAfter'] != 'true':
+                return {'Result': 'RestoreAfter is false: %s stays active in %s.' % (volume_id, current_az)}
+            started = time.time()
+            readiness = failover_readiness(volume_id)
+            while readiness != 'ready' and time.time() - started < 300:
+                time.sleep(10)
+                readiness = failover_readiness(volume_id)
+            if readiness != 'ready':
+                raise RuntimeError('Volume %s is not ready to fail back (FailoverReadiness=%s). It stays active in %s.'
+                                   % (volume_id, readiness, current_az))
+            ec2_query('FailoverVolumes', {'VolumeId': volume_id, 'SourceActiveAvailabilityZone': current_az})
+            while time.time() - started < 400:
+                if ec2.describe_volumes(VolumeIds=[volume_id])['Volumes'][0]['AvailabilityZone'] == original_az:
+                    return {'Result': 'Failed %s back to %s. Unmount the old mount on %s, run a file system check and mount the volume again.'
+                                      % (volume_id, original_az, writer)}
+                time.sleep(1)
+            raise RuntimeError('Volume %s did not fail back to %s' % (volume_id, original_az))
+    outputs:
+      - Name: Result
+        Selector: $.Payload.Result
+        Type: String
+
+  - name: ChooseProbeResults
+    description: 'Collect the probe results only when the probe was started.'
+    action: aws:branch
+    isEnd: true
+    inputs:
+      Choices:
+        - NextStep: CollectProbeResults
+          Variable: '{{ ValidateTarget.ProbeEnabled }}'
+          StringEquals: 'true'
+
+  - name: CollectProbeResults
+    description: 'Stop the write probe and report what the writer instance saw.'
+    action: aws:runCommand
+    timeoutSeconds: 180
+    isEnd: true
+    inputs:
+      DocumentName: AWS-RunShellScript
+      InstanceIds:
+        - '{{ ValidateTarget.WriterInstanceId }}'
+      Parameters:
+        executionTimeout: '120'
+        commands:
+          - |
+            #!/bin/bash
+            MOUNT='{{ MountPoint }}'
+            STATE=/var/lib/fis-ebs-io-error
+            LOG=/var/log/fis-ebs-io-error-probe.log
+            if [ ! -f "$STATE/marker" ]; then
+              echo "The write probe was not started for this experiment."
+              exit 0
+            fi
+            touch "$STATE/stop"
+            sleep 2
+            pkill -f "$STATE/probe.py" 2>/dev/null
+            echo "== Write probe on $MOUNT (started $(cat "$STATE/marker"))"
+            echo "-- Results (count result detail)"
+            awk '{print $3, $4}' "$LOG" | sort | uniq -c
+            echo "-- Last successful write before the first failure"
+            awk '/result=OK/ {ok=$0} !/result=OK/ {print ok; exit}' "$LOG"
+            echo "-- First failures"
+            grep -v 'result=OK' "$LOG" | head -5
+            echo "-- First occurrence of each failure"
+            grep -v 'result=OK' "$LOG" | awk '!seen[$3 $4]++'
+            echo "-- Last probe line"
+            tail -1 "$LOG"
+            echo "== Mount state"
+            grep " $MOUNT " /proc/mounts || echo "$MOUNT is not mounted"
+            echo "== Kernel messages"
+            dmesg -T 2>/dev/null | grep -v SELinux | grep -iE 'I/O error|target error|EXT4-fs|XFS|journal|nvme[0-9]+n[0-9]+:' | tail -12
+            rm -f "$STATE/marker" "$STATE/stop" "$STATE/probe.py"
+            echo "== Full probe log: $LOG"

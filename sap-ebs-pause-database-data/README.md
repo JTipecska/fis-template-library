@@ -13,6 +13,8 @@ Explore the impact of the interruption of EBS Volume which hosts the SAP databas
 
 In this experiment we target EC2 Instances in the current region that have a specific tag attached. 
 
+The `aws:ebs:pause-volume-io` action holds I/O without returning an error to the instance. To test how an application reacts to writes that fail with an error, or to test EBS Multi-AZ volumes, see the [`ebs-volume-io-error-injection`](../ebs-volume-io-error-injection/README.md) experiment.
+
 ## Hypothesis
 
 When an interruption occurs on the Block Storage drive attached to EC2 Instances hosting the SAP database, the application will unable to write data causing a failover to occur to the Standby EC2 instance hosted in another AZ. The failover will occur within 15-30 minutes and user can resume operations. Application has requirement of RTO of 30 minutes RPO of near zero. This validates SAP database cluster configuration.

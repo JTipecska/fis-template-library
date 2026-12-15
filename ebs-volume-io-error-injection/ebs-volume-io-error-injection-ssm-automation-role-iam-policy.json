@@ -1,0 +1,61 @@
+{
+    "Version": "2012-10-17",
+    "Statement": [
+        {
+            "Sid": "AllowEC2DescribeActions",
+            "Effect": "Allow",
+            "Action": [
+                "ec2:DescribeVolumes",
+                "ec2:DescribeVolumeStatus",
+                "ec2:DescribeInstances"
+            ],
+            "Resource": "*"
+        },
+        {
+            "Sid": "AllowVolumeFaultsOnTaggedVolumesAndInstances",
+            "Effect": "Allow",
+            "Action": [
+                "ec2:DetachVolume",
+                "ec2:AttachVolume",
+                "ec2:FailoverVolumes"
+            ],
+            "Resource": [
+                "arn:aws:ec2:<YOUR REGION>:<YOUR AWS ACCOUNT>:volume/*",
+                "arn:aws:ec2:<YOUR REGION>:<YOUR AWS ACCOUNT>:instance/*"
+            ],
+            "Condition": {
+                "StringEquals": {
+                    "aws:ResourceTag/FIS-Ready": "True"
+                }
+            }
+        },
+        {
+            "Sid": "AllowSSMSendCommandToTaggedInstances",
+            "Effect": "Allow",
+            "Action": "ssm:SendCommand",
+            "Resource": "arn:aws:ec2:<YOUR REGION>:<YOUR AWS ACCOUNT>:instance/*",
+            "Condition": {
+                "StringEquals": {
+                    "ssm:resourceTag/FIS-Ready": "True"
+                }
+            }
+        },
+        {
+            "Sid": "AllowSSMSendCommandDocument",
+            "Effect": "Allow",
+            "Action": "ssm:SendCommand",
+            "Resource": "arn:aws:ssm:<YOUR REGION>::document/AWS-RunShellScript"
+        },
+        {
+            "Sid": "AllowSSMCommandStatus",
+            "Effect": "Allow",
+            "Action": [
+                "ssm:ListCommands",
+                "ssm:ListCommandInvocations",
+                "ssm:GetCommandInvocation",
+                "ssm:DescribeInstanceInformation"
+            ],
+            "Resource": "*"
+        }
+    ]
+}
