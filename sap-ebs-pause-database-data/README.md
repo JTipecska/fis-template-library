@@ -15,6 +15,8 @@ In this experiment we target EC2 Instances in the current region that have a spe
 
 The `aws:ebs:pause-volume-io` action holds I/O without returning an error to the instance. To test how an application reacts to writes that fail with an error, or to test EBS Multi-AZ volumes, see the [`ebs-volume-io-error-injection`](../ebs-volume-io-error-injection/README.md) experiment.
 
+To test the operating system timeout path, set the pause `duration` in the template equal to or greater than `nvme_core.io_timeout` of the instances (see `/sys/module/nvme_core/parameters/io_timeout`). With a shorter duration, I/O is only delayed and no error reaches the application. See [Pause I/O fault injection](https://docs.aws.amazon.com/ebs/latest/userguide/ebs-fis-pause-io.html). For a generic template that is not SAP specific, see [`ebs-volume-pause-io`](../ebs-volume-pause-io/README.md).
+
 ## Hypothesis
 
 When an interruption occurs on the Block Storage drive attached to EC2 Instances hosting the SAP database, the application will unable to write data causing a failover to occur to the Standby EC2 instance hosted in another AZ. The failover will occur within 15-30 minutes and user can resume operations. Application has requirement of RTO of 30 minutes RPO of near zero. This validates SAP database cluster configuration.

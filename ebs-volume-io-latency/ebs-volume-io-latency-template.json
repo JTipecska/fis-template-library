@@ -1,0 +1,47 @@
+{
+    "description": "EBS Volume I/O Latency - tagged volumes in one Availability Zone",
+    "targets": {
+        "TaggedVolumes": {
+            "resourceType": "aws:ec2:ebs-volume",
+            "resourceTags": {
+                "FIS-Ready": "True",
+                "FIS-Application": "<YOUR APPLICATION>"
+            },
+            "selectionMode": "ALL",
+            "parameters": {
+                "availabilityZoneIdentifier": "<YOUR AVAILABILITY ZONE>"
+            }
+        }
+    },
+    "actions": {
+        "InjectVolumeIOLatency": {
+            "actionId": "aws:ebs:volume-io-latency",
+            "description": "Add write latency on all tagged volumes in the Availability Zone",
+            "parameters": {
+                "writeIOLatencyMilliseconds": "250",
+                "writeIOPercentage": "100",
+                "readIOLatencyMilliseconds": "10",
+                "readIOPercentage": "0.1",
+                "duration": "PT5M"
+            },
+            "targets": {
+                "Volumes": "TaggedVolumes"
+            }
+        }
+    },
+    "stopConditions": [
+        {
+            "source": "aws:cloudwatch:alarm",
+            "value": "arn:aws:cloudwatch:<YOUR REGION>:<YOUR AWS ACCOUNT>:alarm:<YOUR GUARD ALARM>"
+        }
+    ],
+    "roleArn": "arn:aws:iam::<YOUR AWS ACCOUNT>:role/<YOUR ROLE NAME>",
+    "tags": {
+        "Name": "ebs-volume-io-latency",
+        "ExperimentType": "EbsVolumeIoLatency"
+    },
+    "experimentOptions": {
+        "accountTargeting": "single-account",
+        "emptyTargetResolutionMode": "fail"
+    }
+}

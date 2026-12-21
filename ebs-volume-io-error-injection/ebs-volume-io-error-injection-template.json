@@ -7,14 +7,15 @@
             "description": "Inject a volume-level fault into the target EBS volume and restore it after the duration",
             "parameters": {
                 "documentArn": "arn:aws:ssm:<YOUR REGION>:<YOUR AWS ACCOUNT>:document/EbsVolumeIoErrorInjection-Automation",
-                "documentParameters": "{\"VolumeId\":\"<YOUR VOLUME ID>\",\"FaultType\":\"volume-detach\",\"DurationSeconds\":\"120\",\"RestoreAfter\":\"true\",\"MountPoint\":\"\",\"ProbeIntervalMs\":\"200\",\"ProbeDeadlineMs\":\"1000\"}",
+                "documentParameters": "{\"VolumeId\":\"<YOUR VOLUME ID>\",\"FaultType\":\"volume-detach\",\"DurationSeconds\":\"120\",\"RestoreAfter\":\"true\",\"MountPoint\":\"\",\"RemountAfter\":\"false\",\"ProbeIntervalMs\":\"200\",\"ProbeDeadlineMs\":\"1000\"}",
                 "maxDuration": "PT90M"
             }
         }
     },
     "stopConditions": [
         {
-            "source": "none"
+            "source": "aws:cloudwatch:alarm",
+            "value": "arn:aws:cloudwatch:<YOUR REGION>:<YOUR AWS ACCOUNT>:alarm:<YOUR GUARD ALARM>"
         }
     ],
     "roleArn": "arn:aws:iam::<YOUR AWS ACCOUNT>:role/EbsVolumeIoErrorInjection-FIS-Role",

@@ -1,0 +1,43 @@
+{
+    "description": "EBS Pause Volume I/O - tagged volumes in one Availability Zone",
+    "targets": {
+        "TaggedVolumes": {
+            "resourceType": "aws:ec2:ebs-volume",
+            "resourceTags": {
+                "FIS-Ready": "True",
+                "FIS-Application": "<YOUR APPLICATION>"
+            },
+            "selectionMode": "ALL",
+            "parameters": {
+                "availabilityZoneIdentifier": "<YOUR AVAILABILITY ZONE>"
+            }
+        }
+    },
+    "actions": {
+        "PauseVolumeIO": {
+            "actionId": "aws:ebs:pause-volume-io",
+            "description": "Pause I/O on all tagged volumes in the Availability Zone",
+            "parameters": {
+                "duration": "PT5M"
+            },
+            "targets": {
+                "Volumes": "TaggedVolumes"
+            }
+        }
+    },
+    "stopConditions": [
+        {
+            "source": "aws:cloudwatch:alarm",
+            "value": "arn:aws:cloudwatch:<YOUR REGION>:<YOUR AWS ACCOUNT>:alarm:<YOUR GUARD ALARM>"
+        }
+    ],
+    "roleArn": "arn:aws:iam::<YOUR AWS ACCOUNT>:role/<YOUR ROLE NAME>",
+    "tags": {
+        "Name": "ebs-volume-pause-io",
+        "ExperimentType": "EbsVolumePauseIo"
+    },
+    "experimentOptions": {
+        "accountTargeting": "single-account",
+        "emptyTargetResolutionMode": "fail"
+    }
+}

@@ -18,7 +18,7 @@ The native FIS actions for EBS (`aws:ebs:pause-volume-io` and `aws:ebs:volume-io
 | `volume-detach` | Force-detaches the volume from the instance that writes to it, holds, then reattaches it | Single-AZ and Multi-AZ | `EIO` |
 | `volume-failover` | Calls `FailoverVolumes`, which leaves the previous writer on the standby replica, holds, then fails back | Multi-AZ only | `EREMOTEIO`, then `EROFS` (ext4 with `errors=remount-ro`) or `EIO` (XFS) |
 
-To test a write stall without an error on a single-AZ volume, use `aws:ebs:pause-volume-io`, for example with the [`sap-ebs-pause-database-data`](../sap-ebs-pause-database-data/README.md) template.
+The two native actions and this experiment answer different questions: this experiment returns errors, and the native actions produce stalls and latency. To test a write stall without an error on single-AZ volumes, use [`ebs-volume-pause-io`](../ebs-volume-pause-io/README.md). To test slow I/O, use [`ebs-volume-io-latency`](../ebs-volume-io-latency/README.md). Both select all tagged volumes in one Availability Zone.
 
 ## Hypothesis
 
@@ -39,10 +39,11 @@ Before running this experiment, ensure that:
 1. You have the necessary permissions to execute the FIS experiment and to create the IAM roles and the Systems Manager document listed under [Create Required Experiment Resources](#create-required-experiment-resources).
 2. The IAM role specified in the `roleArn` field has the required permissions to start the Systems Manager automation (sample policy provided).
 3. The EBS volume you want to target has the `FIS-Ready=True` tag. The instances the volume is attached to must have the same tag, because the sample IAM policy only allows the fault on tagged volumes and tagged instances.
-4. The volume is a data volume attached to a running Linux instance. Root volumes are rejected. A Multi-AZ volume may also be attached to an instance in the standby Availability Zone.
-5. To use the optional write probe, the instance that writes to the volume is a Linux instance managed by AWS Systems Manager (SSM Agent running, instance profile with `AmazonSSMManagedInstanceCore`) and has `python3` installed. Without the probe, the experiment runs no command on the instance.
-6. For `volume-failover`, the volume is a Multi-AZ volume and its `FailoverReadiness` is `ready`.
-7. You run the experiment against a non-production volume first. A forced detach does not give the instance the opportunity to flush file system caches, and the Amazon EC2 API reference states that it can lead to data loss or a corrupted file system.
+4. For Multi-AZ volumes, the Region supports them. [EBS Multi-AZ volumes](https://docs.aws.amazon.com/ebs/latest/userguide/ebs-multi-az-volumes.html) are not available in US West (N. California), Middle East (Bahrain), Middle East (UAE), the AWS GovCloud (US) Regions and the China Regions. `volume-detach` still works for single-AZ volumes in those Regions.
+5. The volume is a data volume attached to a running Linux instance. Root volumes are rejected. A Multi-AZ volume may also be attached to an instance in the standby Availability Zone.
+6. To use the optional write probe, the instance that writes to the volume is a Linux instance managed by AWS Systems Manager (SSM Agent running, instance profile with `AmazonSSMManagedInstanceCore`) and has `python3` installed. Without the probe, the experiment runs no command on the instance.
+7. For `volume-failover`, the volume is a Multi-AZ volume and its `FailoverReadiness` is `ready`.
+8. You run the experiment against a non-production volume first. A forced detach does not give the instance the opportunity to flush file system caches, and the Amazon EC2 API reference states that it can lead to data loss or a corrupted file system.
 
 ### Create Required Experiment Resources
 
@@ -75,13 +76,14 @@ Set these in the `documentParameters` of the `InjectVolumeFault` action in the e
 | `DurationSeconds` | `120` | How long the fault is held before the volume is restored (10 to 3600) |
 | `RestoreAfter` | `true` | `true` reattaches the volume or fails it back after the duration. Set it to `false` when your own automation takes over the volume during the experiment |
 | `MountPoint` | empty | Mount point of the volume on the writer instance. When set, the write probe runs and its results are returned. When empty, the probe steps are skipped and no command runs on the instance |
+| `RemountAfter` | `false` | `true` runs the optional recovery check after the probe results are collected, see [Recovery check](#recovery-check). Needs `MountPoint` |
 | `ProbeIntervalMs` | `200` | Interval between probe writes |
 | `ProbeDeadlineMs` | `1000` | A probe write that has not completed after this time is logged as a stall |
 
 Example for a Multi-AZ failover with the write probe:
 
 ```json
-{"VolumeId":"vol-0123456789abcdef0","FaultType":"volume-failover","DurationSeconds":"120","RestoreAfter":"true","MountPoint":"/data","ProbeIntervalMs":"200","ProbeDeadlineMs":"1000"}
+{"VolumeId":"vol-0123456789abcdef0","FaultType":"volume-failover","DurationSeconds":"120","RestoreAfter":"true","MountPoint":"/data","RemountAfter":"false","ProbeIntervalMs":"200","ProbeDeadlineMs":"1000"}
 ```
 
 ## How it works
@@ -95,7 +97,9 @@ The experiment has one action, `aws:ssm:start-automation-execution`, which runs 
 5. **RestoreVolume** reattaches the volume to the writer with the original device name, or fails the volume back to the original Availability Zone. If the active Availability Zone changed during the experiment because your automation failed the volume over, the step leaves the volume where it is and reports that. This step also runs when the experiment is stopped or when the fault injection fails.
 6. **CollectProbeResults** (skipped when `MountPoint` is empty) stops the probe and returns a summary: result counts, the last successful write, the first failures, the mount state and the related kernel messages.
 
-The runbook does not unmount, check or mount the file system. See [Restoring the file system](#restoring-the-file-system).
+7. **ValidateRecovery** (optional, only when `RemountAfter` is `true`) runs after the probe results are collected. See [Recovery check](#recovery-check).
+
+Without `RemountAfter`, the runbook does not unmount, check or mount the file system. See [Restoring the file system](#restoring-the-file-system).
 
 The Multi-AZ volume APIs are newer than the AWS SDK available in the Automation runtime, so the scripts in the document call the Amazon EC2 Query API directly with Signature Version 4 for `DescribeVolumes`, `DescribeVolumeStatus` and `FailoverVolumes`.
 
@@ -140,6 +144,17 @@ umount /data
 mount /dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_vol0123456789abcdef0 /data
 ```
 
+## Recovery check
+
+The optional `ValidateRecovery` step reports whether the writer instance accepts a synced write again after the experiment. It runs only when `RemountAfter` is `true` and `MountPoint` is set, and it runs after the probe has stopped. On the writer instance it:
+
+1. Waits up to 60 seconds for `/dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_<volume ID without the hyphen>` to appear. If the device does not appear, the volume is not attached to this instance, for example because your automation moved the volume. The step then reports `recovered=skipped` and changes nothing.
+2. Returns `recovered=true` without changing anything when the mount at `MountPoint` already accepts a synced write.
+3. Otherwise unmounts `MountPoint`, runs `e2fsck -p` for ext2, ext3 and ext4 (an exit code of 4 or higher counts as a failure), or relies on the log replay at mount time for XFS, and mounts the volume again. It uses the `/etc/fstab` entry for `MountPoint` when there is one, and the device path otherwise.
+4. Writes one block with `dd` using `oflag=dsync`, removes the test file, and prints `recovered=true elapsed_seconds=<n>` or `recovered=false reason="<reason>" elapsed_seconds=<n>`. The step fails when the result is `recovered=false`.
+
+The result is in `ValidateRecovery.Output` of the automation execution. Use `RemountAfter` only when your own automation has not started the application on the writer instance, because the step unmounts the old mount. Other file systems are not supported and are reported as `recovered=false`. The step needs no additional IAM permission.
+
 ## Considerations
 
 * `volume-failover` with `RestoreAfter=true` fails the volume back after the duration. If your automation started the application on the standby instance during the experiment, the fail back takes the volume away from it. Set `RestoreAfter` to `false` for that test and fail back yourself.
@@ -150,7 +165,11 @@ mount /dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_vol0123456789abcdef0 /data
 
 ## Stop Conditions
 
-The experiment does not have any specific stop conditions defined. It will continue to run until manually stopped or until the automation has restored the volume and returned the probe results. When you stop the experiment during the fault, the automation skips the remaining hold time and runs the restore and probe collection steps.
+The template contains a placeholder stop condition, `arn:aws:cloudwatch:<YOUR REGION>:<YOUR AWS ACCOUNT>:alarm:<YOUR GUARD ALARM>`. Replace it with the ARN of a CloudWatch alarm that you own, or replace the whole `stopConditions` entry with `{"source": "none"}` to run without one. The template cannot be imported while the placeholder is in place.
+
+Choose an alarm on a metric that the fault does not move by itself, such as the error rate of a service that must stay healthy. An alarm on the write errors of the targeted writer stops the experiment at once, because the fault itself causes them. The FIS role needs `cloudwatch:DescribeAlarms`, which the sample policy contains. See [Stop conditions](https://docs.aws.amazon.com/fis/latest/userguide/stop-conditions.html).
+
+When the alarm fires or you stop the experiment during the fault, FIS stops the Automation execution. The automation skips the remaining hold time and runs the restore and probe collection steps. Without a stop condition, the experiment runs until you stop it or until the automation has restored the volume and returned the probe results.
 
 ## Observability and stop conditions
 

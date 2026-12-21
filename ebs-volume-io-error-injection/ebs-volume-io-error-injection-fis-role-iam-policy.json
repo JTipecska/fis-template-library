@@ -27,6 +27,12 @@
             }
         },
         {
+            "Sid": "AllowStopConditionAlarmRead",
+            "Effect": "Allow",
+            "Action": "cloudwatch:DescribeAlarms",
+            "Resource": "*"
+        },
+        {
             "Sid": "AllowCloudWatchLogs",
             "Effect": "Allow",
             "Action": [

@@ -36,6 +36,14 @@ parameters:
     default: ''
     allowedPattern: '^$|^/[A-Za-z0-9_./-]{1,200}$'
 
+  RemountAfter:
+    type: String
+    description: 'Optional. true runs a recovery check after the probe results are collected: unmount the old mount, check the file system (ext4: e2fsck -p), mount the volume again at MountPoint and complete one synced write. Needs MountPoint. Use it only when your own automation has not started the application on the writer. The default false changes nothing.'
+    default: 'false'
+    allowedValues:
+      - 'true'
+      - 'false'
+
   ProbeIntervalMs:
     type: String
     description: 'Interval between probe writes in milliseconds.'
@@ -53,6 +61,7 @@ outputs:
   - InjectFault.Result
   - RestoreVolume.Result
   - CollectProbeResults.Output
+  - ValidateRecovery.Output
 
 mainSteps:
   - name: ValidateTarget
@@ -67,6 +76,7 @@ mainSteps:
         VolumeId: '{{ VolumeId }}'
         FaultType: '{{ FaultType }}'
         MountPoint: '{{ MountPoint }}'
+        RemountAfter: '{{ RemountAfter }}'
       Script: |
         import re
         import urllib.error
@@ -100,6 +110,8 @@ mainSteps:
         def handler(events, context):
             volume_id = events['VolumeId']
             fault = events['FaultType']
+            if events['RemountAfter'] == 'true' and not events['MountPoint']:
+                raise RuntimeError('RemountAfter=true needs MountPoint')
             volume = ec2_query('DescribeVolumes', {'VolumeId.1': volume_id}).find('volumeSet/item')
             if volume is None:
                 raise RuntimeError('Volume %s not found' % volume_id)
@@ -479,7 +491,7 @@ mainSteps:
     description: 'Stop the write probe and report what the writer instance saw.'
     action: aws:runCommand
     timeoutSeconds: 180
-    isEnd: true
+    nextStep: ChooseValidateRecovery
     inputs:
       DocumentName: AWS-RunShellScript
       InstanceIds:
@@ -516,3 +528,87 @@ mainSteps:
             dmesg -T 2>/dev/null | grep -v SELinux | grep -iE 'I/O error|target error|EXT4-fs|XFS|journal|nvme[0-9]+n[0-9]+:' | tail -12
             rm -f "$STATE/marker" "$STATE/stop" "$STATE/probe.py"
             echo "== Full probe log: $LOG"
+
+  - name: ChooseValidateRecovery
+    description: 'Run the recovery check only when RemountAfter is true.'
+    action: aws:branch
+    isEnd: true
+    inputs:
+      Choices:
+        - NextStep: ValidateRecovery
+          Variable: '{{ RemountAfter }}'
+          StringEquals: 'true'
+
+  - name: ValidateRecovery
+    description: 'Optional recovery check on the writer instance: unmount the old mount, check the file system, mount the volume again and complete one synced write.'
+    action: aws:runCommand
+    timeoutSeconds: 420
+    isEnd: true
+    inputs:
+      DocumentName: AWS-RunShellScript
+      InstanceIds:
+        - '{{ ValidateTarget.WriterInstanceId }}'
+      Parameters:
+        executionTimeout: '360'
+        commands:
+          - |
+            #!/bin/bash
+            set -u
+            MOUNT='{{ MountPoint }}'
+            VOLUME='{{ VolumeId }}'
+            DEV="/dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_$(echo "$VOLUME" | tr -d '-')"
+            TESTFILE="$MOUNT/.fis-ebs-io-error-validate"
+            START=$(date +%s.%N)
+            log() { echo "[$(date -u '+%Y-%m-%d %H:%M:%S')] $*"; }
+            elapsed() { awk -v s="$START" -v e="$(date +%s.%N)" 'BEGIN {printf "%.1f", e - s}'; }
+            fail() { log "ERROR: $*"; echo "recovered=false reason=\"$*\" elapsed_seconds=$(elapsed)"; exit 1; }
+            synced_write() { timeout 15 dd if=/dev/zero of="$TESTFILE" bs=4096 count=1 oflag=dsync conv=fsync status=none 2>/dev/null; }
+
+            for i in $(seq 1 30); do
+              [ -e "$DEV" ] && break
+              sleep 2
+            done
+            if [ ! -e "$DEV" ]; then
+              echo "recovered=skipped reason=\"volume $VOLUME is not attached to this instance\" elapsed_seconds=$(elapsed)"
+              exit 0
+            fi
+
+            if mountpoint -q "$MOUNT" && synced_write; then
+              rm -f "$TESTFILE"
+              echo "recovered=true detail=\"the mount at $MOUNT already accepts a synced write, nothing was remounted\" elapsed_seconds=$(elapsed)"
+              exit 0
+            fi
+
+            if mountpoint -q "$MOUNT"; then
+              log "Unmounting $MOUNT"
+              umount "$MOUNT" || fail "umount of $MOUNT failed, a process may still use it"
+            fi
+
+            FSTYPE=$(blkid -o value -s TYPE "$DEV")
+            log "File system on $DEV: ${FSTYPE:-unknown}"
+            case "$FSTYPE" in
+              ext2|ext3|ext4)
+                e2fsck -p "$DEV"
+                RC=$?
+                log "e2fsck exit code $RC"
+                [ "$RC" -lt 4 ] || fail "e2fsck reported uncorrected errors (exit code $RC)"
+                ;;
+              xfs)
+                log "XFS replays its log at mount time"
+                ;;
+              *)
+                fail "unsupported or unknown file system type '${FSTYPE:-none}'"
+                ;;
+            esac
+
+            log "Mounting the volume at $MOUNT"
+            if grep -qsE "[[:space:]]$MOUNT[[:space:]]" /etc/fstab; then
+              mount "$MOUNT" || fail "mount $MOUNT from /etc/fstab failed"
+            else
+              mount "$DEV" "$MOUNT" || fail "mount of $DEV at $MOUNT failed"
+            fi
+
+            synced_write || fail "the synced write to $MOUNT failed after the remount"
+            rm -f "$TESTFILE"
+            log "Synced write completed"
+            echo "recovered=true elapsed_seconds=$(elapsed)"
