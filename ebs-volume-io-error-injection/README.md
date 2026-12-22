@@ -165,11 +165,30 @@ The result is in `ValidateRecovery.Output` of the automation execution. Use `Rem
 
 ## Stop Conditions
 
-The template contains a placeholder stop condition, `arn:aws:cloudwatch:<YOUR REGION>:<YOUR AWS ACCOUNT>:alarm:<YOUR GUARD ALARM>`. Replace it with the ARN of a CloudWatch alarm that you own, or replace the whole `stopConditions` entry with `{"source": "none"}` to run without one. The template cannot be imported while the placeholder is in place.
+The template does not contain a CloudWatch alarm stop condition. It uses `{"source": "none"}`, so the experiment runs until it completes or until you stop it.
+
+To add a CloudWatch alarm as a stop condition, replace the `stopConditions` entry in the template with the following, using the ARN of an alarm that you own:
+
+```json
+"stopConditions": [
+    {
+        "source": "aws:cloudwatch:alarm",
+        "value": "arn:aws:cloudwatch:<YOUR REGION>:<YOUR AWS ACCOUNT>:alarm:<YOUR GUARD ALARM>"
+    }
+]
+```
 
 Choose an alarm on a metric that the fault does not move by itself, such as the error rate of a service that must stay healthy. An alarm on the write errors of the targeted writer stops the experiment at once, because the fault itself causes them. The FIS role needs `cloudwatch:DescribeAlarms`, which the sample policy contains. See [Stop conditions](https://docs.aws.amazon.com/fis/latest/userguide/stop-conditions.html).
 
-When the alarm fires or you stop the experiment during the fault, FIS stops the Automation execution. The automation skips the remaining hold time and runs the restore and probe collection steps. Without a stop condition, the experiment runs until you stop it or until the automation has restored the volume and returned the probe results.
+FIS refuses to start an experiment when a stop condition alarm is not in the `OK` state, for example when it is in `ALARM` or `INSUFFICIENT_DATA`. Check the alarm state before you start the experiment:
+
+```bash
+aws cloudwatch describe-alarms --alarm-names <YOUR GUARD ALARM> --query 'MetricAlarms[].StateValue' --output text
+```
+
+Make sure that the alarm reports data, because an alarm that treats missing data as breaching stays out of the `OK` state.
+
+When you stop the experiment during the fault, or when an alarm that you added stops it, FIS stops the Automation execution. The automation skips the remaining hold time and runs the restore and probe collection steps. Without a stop condition, the experiment runs until you stop it or until the automation has restored the volume and returned the probe results.
 
 ## Observability and stop conditions
 
