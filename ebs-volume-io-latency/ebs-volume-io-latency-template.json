@@ -31,8 +31,7 @@
     },
     "stopConditions": [
         {
-            "source": "aws:cloudwatch:alarm",
-            "value": "arn:aws:cloudwatch:<YOUR REGION>:<YOUR AWS ACCOUNT>:alarm:<YOUR GUARD ALARM>"
+            "source": "none"
         }
     ],
     "roleArn": "arn:aws:iam::<YOUR AWS ACCOUNT>:role/<YOUR ROLE NAME>",

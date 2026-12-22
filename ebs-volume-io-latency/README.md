@@ -66,9 +66,28 @@ FIS resolves the target volumes from the tags and the Availability Zone, then ca
 
 ## Stop Conditions
 
-The template contains a placeholder stop condition, `arn:aws:cloudwatch:<YOUR REGION>:<YOUR AWS ACCOUNT>:alarm:<YOUR GUARD ALARM>`. Replace it with the ARN of a CloudWatch alarm that you own, or replace the whole `stopConditions` entry with `{"source": "none"}` to run without one. The template cannot be imported while the placeholder is in place. Without a stop condition, the experiment runs until the duration ends or until you stop it. Stopping the experiment removes the fault and I/O returns to normal.
+The template does not contain a CloudWatch alarm stop condition. It uses `{"source": "none"}`, so the experiment runs until it completes or until you stop it. Without a stop condition, the experiment runs until the duration ends or until you stop it. Stopping the experiment removes the fault and I/O returns to normal.
+
+To add a CloudWatch alarm as a stop condition, replace the `stopConditions` entry in the template with the following, using the ARN of an alarm that you own:
+
+```json
+"stopConditions": [
+    {
+        "source": "aws:cloudwatch:alarm",
+        "value": "arn:aws:cloudwatch:<YOUR REGION>:<YOUR AWS ACCOUNT>:alarm:<YOUR GUARD ALARM>"
+    }
+]
+```
 
 Choose an alarm on a metric that the fault does not move by itself, such as the error rate of a service that must stay healthy. An alarm on the write latency or the I/O of the targeted volumes stops the experiment at once. The FIS role needs `cloudwatch:DescribeAlarms`, which the sample policy contains. See [Stop conditions](https://docs.aws.amazon.com/fis/latest/userguide/stop-conditions.html).
+
+FIS refuses to start an experiment when a stop condition alarm is not in the `OK` state, for example when it is in `ALARM` or `INSUFFICIENT_DATA`. Check the alarm state before you start the experiment:
+
+```bash
+aws cloudwatch describe-alarms --alarm-names <YOUR GUARD ALARM> --query 'MetricAlarms[].StateValue' --output text
+```
+
+Make sure that the alarm reports data, because an alarm that treats missing data as breaching stays out of the `OK` state.
 
 ## Observability and stop conditions
 
