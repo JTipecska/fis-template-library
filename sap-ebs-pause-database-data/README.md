@@ -15,7 +15,7 @@ In this experiment we target EC2 Instances in the current region that have a spe
 
 The `aws:ebs:pause-volume-io` action holds I/O without returning an error to the instance. To test how an application reacts to writes that fail with an error, or to test EBS Multi-AZ volumes, see the [`ebs-volume-io-error-injection`](../ebs-volume-io-error-injection/README.md) experiment.
 
-To test the operating system timeout path, set the pause `duration` in the template equal to or greater than `nvme_core.io_timeout` of the instances (see `/sys/module/nvme_core/parameters/io_timeout`). With a shorter duration, I/O is only delayed and no error reaches the application. See [Pause I/O fault injection](https://docs.aws.amazon.com/ebs/latest/userguide/ebs-fis-pause-io.html). For a generic template that is not SAP specific, see [`ebs-volume-pause-io`](../ebs-volume-pause-io/README.md).
+To test the operating system timeout path, set the pause `duration` in the template equal to or greater than `nvme_core.io_timeout` of the instances (see `/sys/module/nvme_core/parameters/io_timeout`). With a shorter duration, I/O is only delayed and no error reaches the application. If `nvme_core.io_timeout` is at its maximum (`4294967295`), a pause only stalls I/O and never returns an error, whatever the duration. See [Pause I/O fault injection](https://docs.aws.amazon.com/ebs/latest/userguide/ebs-fis-pause-io.html). For a generic template that is not SAP specific, see [`ebs-volume-pause-io`](../ebs-volume-pause-io/README.md).
 
 ## Hypothesis
 
