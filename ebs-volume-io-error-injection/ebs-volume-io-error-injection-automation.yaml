@@ -1,5 +1,5 @@
 schemaVersion: '0.3'
-description: 'Inject a volume-level fault into an Amazon EBS volume (single-AZ or Multi-AZ) so that the instance writing to it receives real storage errors, then restore the volume.'
+description: 'Inject a fault into an Amazon EBS volume (single-AZ or Multi-AZ): storage errors on the instance that writes to it, a write stall, or a Multi-AZ standby that is not ready to fail over. Then restore the volume.'
 assumeRole: 'arn:aws:iam::{{ global:ACCOUNT_ID }}:role/EbsVolumeIoErrorInjection-SSM-Automation-Role'
 
 parameters:
@@ -10,11 +10,19 @@ parameters:
 
   FaultType:
     type: String
-    description: 'volume-detach force-detaches the volume from the instance that writes to it (single-AZ and Multi-AZ volumes). volume-failover fails a Multi-AZ volume over to its standby Availability Zone, which leaves the previous writer on the standby replica.'
+    description: 'volume-detach force-detaches the volume from the instance that writes to it (single-AZ and Multi-AZ volumes). volume-failover fails a Multi-AZ volume over to its standby Availability Zone, which leaves the previous writer on the standby replica. io-stall freezes the file system at MountPoint on the writer instance, so writes block without an error (single-AZ and Multi-AZ volumes, needs MountPoint). standby-change moves the standby replica of a Multi-AZ volume to StandbyAvailabilityZone, so the volume is not ready to fail over while the new standby catches up.'
     default: 'volume-detach'
     allowedValues:
       - volume-detach
       - volume-failover
+      - io-stall
+      - standby-change
+
+  StandbyAvailabilityZone:
+    type: String
+    description: 'Only for FaultType standby-change. Name of the Availability Zone to move the standby replica to, for example us-east-1c. It must differ from the active and the current standby Availability Zone.'
+    default: ''
+    allowedPattern: '^$|^[a-z]{2}(-[a-z]+)+-[0-9][a-z]$'
 
   DurationSeconds:
     type: String
@@ -24,7 +32,7 @@ parameters:
 
   RestoreAfter:
     type: String
-    description: 'true reattaches the volume (volume-detach) or fails it back (volume-failover) after the duration. Set to false when your own automation takes over the volume during the experiment.'
+    description: 'true reattaches the volume (volume-detach), fails it back (volume-failover) or moves the standby replica back (standby-change) after the duration. Set to false when your own automation takes over the volume during the experiment. io-stall always ends the freeze.'
     default: 'true'
     allowedValues:
       - 'true'
@@ -76,6 +84,7 @@ mainSteps:
         VolumeId: '{{ VolumeId }}'
         FaultType: '{{ FaultType }}'
         MountPoint: '{{ MountPoint }}'
+        StandbyAvailabilityZone: '{{ StandbyAvailabilityZone }}'
         RemountAfter: '{{ RemountAfter }}'
       Script: |
         import re
@@ -126,6 +135,8 @@ mainSteps:
 
             ec2 = boto3.client('ec2')
             writers = []
+            standby_instance_id = ''
+            standby_device = ''
             for attachment in volume.findall('attachmentSet/item'):
                 if attachment.findtext('status') != 'attached':
                     continue
@@ -133,6 +144,9 @@ mainSteps:
                 instance = ec2.describe_instances(InstanceIds=[instance_id])['Reservations'][0]['Instances'][0]
                 if instance['Placement']['AvailabilityZone'] == active_az:
                     writers.append((instance, attachment.findtext('device')))
+                elif instance['Placement']['AvailabilityZone'] == standby_az:
+                    standby_instance_id = instance_id
+                    standby_device = attachment.findtext('device')
             if len(writers) != 1:
                 raise RuntimeError('Expected exactly one instance attached to %s in its active Availability Zone %s, found %d'
                                    % (volume_id, active_az, len(writers)))
@@ -153,11 +167,23 @@ mainSteps:
                     raise RuntimeError('FaultType volume-failover needs a Multi-AZ volume. %s is a single-AZ volume.' % volume_id)
                 if readiness != 'ready':
                     raise RuntimeError('Volume %s is not ready to fail over (FailoverReadiness=%s)' % (volume_id, readiness))
+            if fault == 'io-stall' and not events['MountPoint']:
+                raise RuntimeError('FaultType io-stall needs MountPoint')
+            if fault == 'standby-change':
+                new_standby = events['StandbyAvailabilityZone']
+                if not is_multi_az:
+                    raise RuntimeError('FaultType standby-change needs a Multi-AZ volume. %s is a single-AZ volume.' % volume_id)
+                if not new_standby or new_standby in (active_az, standby_az):
+                    raise RuntimeError('FaultType standby-change needs StandbyAvailabilityZone set to an Availability Zone other than %s (active) and %s (standby)'
+                                       % (active_az, standby_az))
+                if readiness != 'ready':
+                    raise RuntimeError('Volume %s must be ready to fail over before the standby is moved (FailoverReadiness=%s)' % (volume_id, readiness))
 
             summary = 'volume=%s multiAz=%s activeAz=%s standbyAz=%s writer=%s device=%s failoverReadiness=%s' % (
                 volume_id, is_multi_az, active_az, standby_az or '-', instance['InstanceId'], device, readiness or '-')
             return {'WriterInstanceId': instance['InstanceId'], 'Device': device, 'ActiveAz': active_az,
                     'IsMultiAz': str(is_multi_az).lower(), 'ProbeEnabled': 'true' if events.get('MountPoint') else 'false',
+                    'StandbyAz': standby_az, 'StandbyInstanceId': standby_instance_id, 'StandbyDevice': standby_device,
                     'Summary': summary}
     outputs:
       - Name: WriterInstanceId
@@ -174,6 +200,15 @@ mainSteps:
         Type: String
       - Name: ProbeEnabled
         Selector: $.Payload.ProbeEnabled
+        Type: String
+      - Name: StandbyAz
+        Selector: $.Payload.StandbyAz
+        Type: String
+      - Name: StandbyInstanceId
+        Selector: $.Payload.StandbyInstanceId
+        Type: String
+      - Name: StandbyDevice
+        Selector: $.Payload.StandbyDevice
         Type: String
       - Name: Summary
         Selector: $.Payload.Summary
@@ -290,7 +325,7 @@ mainSteps:
             log "Probe started: write and fsync every ${INTERVAL} ms, stall deadline ${DEADLINE} ms, log $LOG"
 
   - name: InjectFault
-    description: 'Force-detach the volume from the writer instance, or fail the Multi-AZ volume over.'
+    description: 'Inject the selected fault: forced detach, failover, file system freeze or standby change.'
     action: aws:executeScript
     timeoutSeconds: 300
     onFailure: step:RestoreVolume
@@ -303,6 +338,10 @@ mainSteps:
         FaultType: '{{ FaultType }}'
         WriterInstanceId: '{{ ValidateTarget.WriterInstanceId }}'
         ActiveAz: '{{ ValidateTarget.ActiveAz }}'
+        MountPoint: '{{ MountPoint }}'
+        DurationSeconds: '{{ DurationSeconds }}'
+        StandbyAvailabilityZone: '{{ StandbyAvailabilityZone }}'
+        StandbyInstanceId: '{{ ValidateTarget.StandbyInstanceId }}'
       Script: |
         import re
         import time
@@ -334,6 +373,26 @@ mainSteps:
             return ET.fromstring(re.sub(r' xmlns="[^"]+"', '', text, count=1))
 
 
+        def run_on_instance(instance_id, script):
+            ssm = boto3.client('ssm')
+            command_id = ssm.send_command(InstanceIds=[instance_id], DocumentName='AWS-RunShellScript',
+                                          Parameters={'commands': [script], 'executionTimeout': ['60']})['Command']['CommandId']
+            started = time.time()
+            while time.time() - started < 120:
+                time.sleep(2)
+                try:
+                    invocation = ssm.get_command_invocation(CommandId=command_id, InstanceId=instance_id)
+                except ssm.exceptions.InvocationDoesNotExist:
+                    continue
+                if invocation['Status'] in ('Success', 'Failed', 'TimedOut', 'Cancelled'):
+                    if invocation['Status'] != 'Success':
+                        raise RuntimeError('Command on %s ended with %s: %s' % (
+                            instance_id, invocation['Status'],
+                            (invocation['StandardOutputContent'] + invocation['StandardErrorContent'])[-400:]))
+                    return invocation['StandardOutputContent'].strip()
+            raise RuntimeError('Command on %s did not finish within 120 s' % instance_id)
+
+
         def handler(events, context):
             volume_id = events['VolumeId']
             writer = events['WriterInstanceId']
@@ -341,6 +400,49 @@ mainSteps:
             ec2 = boto3.client('ec2')
             started = time.time()
             injected_at = time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime(started)) + '.%03dZ' % int((started % 1) * 1000)
+
+            if events['FaultType'] == 'io-stall':
+                mount = events['MountPoint']
+                safety = int(events['DurationSeconds']) + 120
+                # The transient timer ends the freeze even if this automation never reaches RestoreVolume.
+                output = run_on_instance(writer, '\n'.join([
+                    '#!/bin/bash',
+                    'set -e',
+                    "M='%s'" % mount,
+                    'mountpoint -q "$M" || { echo "ERROR: $M is not a mount point"; exit 1; }',
+                    '[ "$(findmnt -n -o TARGET --target "$M")" != "/" ] || { echo "ERROR: the root file system is not supported"; exit 1; }',
+                    'systemctl stop fis-ebs-io-stall.timer fis-ebs-io-stall.service 2>/dev/null || true',
+                    'systemctl reset-failed fis-ebs-io-stall.service 2>/dev/null || true',
+                    'systemd-run --quiet --unit=fis-ebs-io-stall --on-active=%d --timer-property=AccuracySec=1s /usr/sbin/fsfreeze -u "$M"' % safety,
+                    'fsfreeze -f "$M"',
+                    'date -u +%Y-%m-%dT%H:%M:%S.%3NZ',
+                ]))
+                return {'Result': 'Froze the file system at %s on %s at %s. Writes block until the freeze ends. A timer on the instance ends it after %d s at the latest.'
+                                  % (mount, writer, output.splitlines()[-1], safety)}
+
+            if events['FaultType'] == 'standby-change':
+                new_standby = events['StandbyAvailabilityZone']
+                standby_instance = events['StandbyInstanceId']
+                note = ''
+                if standby_instance:
+                    # The standby replica cannot be moved while it is attached to an instance.
+                    ec2.detach_volume(VolumeId=volume_id, InstanceId=standby_instance)
+                    while time.time() - started < 120:
+                        attachments = ec2.describe_volumes(VolumeIds=[volume_id])['Volumes'][0]['Attachments']
+                        if not [a for a in attachments if a['InstanceId'] == standby_instance]:
+                            break
+                        time.sleep(2)
+                    else:
+                        raise RuntimeError('Standby attachment of %s to %s did not detach within 120 s' % (volume_id, standby_instance))
+                    note = ' Detached the standby attachment from %s first.' % standby_instance
+                ec2_query('ModifyVolume', {
+                    'VolumeId': volume_id,
+                    'MultiAvailabilityZoneConfiguration.ConfigurationType': 'multi-az-1',
+                    'MultiAvailabilityZoneConfiguration.StandbyAvailabilityZone.1.AvailabilityZone': new_standby})
+                requested = time.time()
+                return {'Result': 'Requested the standby replica of %s to move to %s at %s.%s FailoverVolumes is rejected until the new standby has caught up.'
+                                  % (volume_id, new_standby,
+                                     time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime(requested)) + '.%03dZ' % int((requested % 1) * 1000), note)}
 
             if events['FaultType'] == 'volume-detach':
                 ec2.detach_volume(VolumeId=volume_id, InstanceId=writer, Force=True)
@@ -374,9 +476,9 @@ mainSteps:
       Duration: 'PT{{ DurationSeconds }}S'
 
   - name: RestoreVolume
-    description: 'Reattach the volume or fail it back, unless the volume was moved during the experiment.'
+    description: 'Reattach the volume, fail it back, end the freeze or move the standby replica back, unless the volume was moved during the experiment.'
     action: aws:executeScript
-    timeoutSeconds: 420
+    timeoutSeconds: 600
     onFailure: step:ChooseProbeResults
     onCancel: step:ChooseProbeResults
     inputs:
@@ -389,6 +491,10 @@ mainSteps:
         WriterInstanceId: '{{ ValidateTarget.WriterInstanceId }}'
         Device: '{{ ValidateTarget.Device }}'
         ActiveAz: '{{ ValidateTarget.ActiveAz }}'
+        MountPoint: '{{ MountPoint }}'
+        StandbyAz: '{{ ValidateTarget.StandbyAz }}'
+        StandbyInstanceId: '{{ ValidateTarget.StandbyInstanceId }}'
+        StandbyDevice: '{{ ValidateTarget.StandbyDevice }}'
       Script: |
         import re
         import time
@@ -426,6 +532,40 @@ mainSteps:
             return details.findtext('failoverReadiness') if details is not None else 'unknown'
 
 
+        def replication_state(volume_id):
+            details = ec2_query('DescribeVolumeStatus', {'VolumeId.1': volume_id}).find(
+                'volumeStatusSet/item/multiAvailabilityZoneStatusDetails')
+            if details is None:
+                return 'unknown', 'unknown', ''
+            return (details.findtext('replicationDataState') or 'unknown', details.findtext('failoverReadiness') or 'unknown',
+                    details.findtext('catchupProgress') or '')
+
+
+        def standby_az_of(volume_id):
+            volume = ec2_query('DescribeVolumes', {'VolumeId.1': volume_id}).find('volumeSet/item')
+            return volume.findtext('multiAvailabilityZoneConfiguration/standbyAvailabilityZoneSet/item/availabilityZone') or ''
+
+
+        def run_on_instance(instance_id, script):
+            ssm = boto3.client('ssm')
+            command_id = ssm.send_command(InstanceIds=[instance_id], DocumentName='AWS-RunShellScript',
+                                          Parameters={'commands': [script], 'executionTimeout': ['60']})['Command']['CommandId']
+            started = time.time()
+            while time.time() - started < 120:
+                time.sleep(2)
+                try:
+                    invocation = ssm.get_command_invocation(CommandId=command_id, InstanceId=instance_id)
+                except ssm.exceptions.InvocationDoesNotExist:
+                    continue
+                if invocation['Status'] in ('Success', 'Failed', 'TimedOut', 'Cancelled'):
+                    if invocation['Status'] != 'Success':
+                        raise RuntimeError('Command on %s ended with %s: %s' % (
+                            instance_id, invocation['Status'],
+                            (invocation['StandardOutputContent'] + invocation['StandardErrorContent'])[-400:]))
+                    return invocation['StandardOutputContent'].strip()
+            raise RuntimeError('Command on %s did not finish within 120 s' % instance_id)
+
+
         def handler(events, context):
             volume_id = events['VolumeId']
             writer = events['WriterInstanceId']
@@ -434,6 +574,87 @@ mainSteps:
             volume = ec2.describe_volumes(VolumeIds=[volume_id])['Volumes'][0]
             current_az = volume['AvailabilityZone']
             attached = [a for a in volume['Attachments'] if a['InstanceId'] == writer]
+
+            if events['FaultType'] == 'io-stall':
+                output = run_on_instance(writer, '\n'.join([
+                    '#!/bin/bash',
+                    "M='%s'" % events['MountPoint'],
+                    'if fsfreeze -u "$M" 2>/dev/null; then echo "Ended the freeze of $M"; else echo "$M was not frozen"; fi',
+                    'systemctl stop fis-ebs-io-stall.timer 2>/dev/null || true',
+                ]))
+                return {'Result': '%s on %s.' % (output.splitlines()[0], writer)}
+
+            if events['FaultType'] == 'standby-change':
+                original_standby = events['StandbyAz']
+                standby_instance = events['StandbyInstanceId']
+                started = time.time()
+                budget = 540
+                current_standby = standby_az_of(volume_id)
+                moved_back = ''
+                if current_az != original_az:
+                    return {'Result': 'Restore skipped: %s was failed over from %s to %s during the experiment. Its standby is in %s.'
+                                      % (volume_id, original_az, current_az, current_standby)}
+                if current_standby != original_standby:
+                    if events['RestoreAfter'] != 'true':
+                        return {'Result': 'RestoreAfter is false: the standby replica of %s stays in %s.' % (volume_id, current_standby)}
+                    last_error = ''
+                    while time.time() - started < budget:
+                        try:
+                            ec2_query('ModifyVolume', {
+                                'VolumeId': volume_id,
+                                'MultiAvailabilityZoneConfiguration.ConfigurationType': 'multi-az-1',
+                                'MultiAvailabilityZoneConfiguration.StandbyAvailabilityZone.1.AvailabilityZone': original_standby})
+                            moved_back = 'Requested the standby replica of %s to move back to %s after %.0f s. ' % (
+                                volume_id, original_standby, time.time() - started)
+                            break
+                        except RuntimeError as error:
+                            last_error = str(error)[-300:]
+                            if 'VolumeModificationRateExceeded' in str(error):
+                                return {'Result': 'The standby replica of %s stays in %s: the volume reached its modification rate limit. Move it back to %s later. %s'
+                                                  % (volume_id, current_standby, original_standby, last_error)}
+                            time.sleep(15)
+                    else:
+                        raise RuntimeError('The standby replica of %s could not be moved back to %s within %d s: %s'
+                                           % (volume_id, original_standby, budget, last_error))
+                def modification_in_progress():
+                    # DescribeVolumeStatus can still report ready for some seconds after a standby change starts.
+                    try:
+                        modifications = ec2.describe_volumes_modifications(VolumeIds=[volume_id])['VolumesModifications']
+                    except Exception:
+                        return False
+                    return bool(modifications) and modifications[0]['ModificationState'] in ('modifying', 'optimizing')
+
+                def reattach_standby():
+                    # Returns a note when the standby instance has its attachment again, else ''.
+                    if not standby_instance or standby_az_of(volume_id) != original_standby:
+                        return ''
+                    attachments = ec2.describe_volumes(VolumeIds=[volume_id])['Volumes'][0]['Attachments']
+                    if [a for a in attachments if a['InstanceId'] == standby_instance]:
+                        return ' The volume is attached to %s.' % standby_instance
+                    try:
+                        ec2.attach_volume(VolumeId=volume_id, InstanceId=standby_instance, Device=events['StandbyDevice'])
+                    except Exception:
+                        return ''
+                    return ' Reattached the volume to %s as %s.' % (standby_instance, events['StandbyDevice'])
+
+                # Reattach before waiting, because a stopped experiment gives this step little time.
+                reattached = reattach_standby()
+                state, readiness, progress = replication_state(volume_id)
+                changing = modification_in_progress()
+                while (changing or state != 'in-sync' or readiness != 'ready') and time.time() - started < budget:
+                    time.sleep(10)
+                    reattached = reattached or reattach_standby()
+                    changing = modification_in_progress()
+                    state, readiness, progress = replication_state(volume_id)
+                reattached = reattached or reattach_standby()
+                if changing or state != 'in-sync' or readiness != 'ready':
+                    return {'Result': '%sThe standby is still catching up (ReplicationDataState=%s, FailoverReadiness=%s, CatchupProgress=%s). '
+                                      'The volume cannot fail over until it is in-sync. Check DescribeVolumeStatus.%s'
+                                      % (moved_back, state, readiness, progress or '-',
+                                         reattached or (' Reattach the volume to %s as %s after that.' % (standby_instance, events['StandbyDevice'])
+                                                        if standby_instance else ''))}
+                return {'Result': '%sThe volume is in-sync and ready to fail over again after %.0f s, standby in %s.%s'
+                                  % (moved_back, time.time() - started, standby_az_of(volume_id), reattached)}
 
             if events['FaultType'] == 'volume-detach':
                 if attached:

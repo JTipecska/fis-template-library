@@ -52,14 +52,17 @@ To run the experiment against volumes in more than one Availability Zone, add on
 
 ## Pause duration and the NVMe I/O timeout
 
-The Linux NVMe driver fails an I/O request after `nvme_core.io_timeout` seconds. To test how your operating system and application react to a request that times out, set the `duration` of the action **equal to or greater than** `nvme_core.io_timeout`. With a shorter duration the I/O is only delayed and completes when the pause ends, so the application sees a stall and no error. In one test with a pause of 28 seconds, writes stayed blocked for the full pause and then completed.
+The Linux NVMe driver fails an I/O request after `nvme_core.io_timeout` seconds. To test how your operating system and application react to a request that times out, set the `duration` of the action **equal to or greater than** `nvme_core.io_timeout`. With a shorter duration the I/O is only delayed and completes when the pause ends, so the application sees a stall and no error. In one test with a pause of 28 seconds and the default timeout, writes stayed blocked for the full pause and then completed.
 
-This guidance applies only when `nvme_core.io_timeout` is lower than the maximum. If `nvme_core.io_timeout` is at its maximum, `4294967295` on the test instance, the driver never fails the request. A pause then only stalls I/O for its whole duration and never returns an error (`EIO`), however long the duration is. To test the error path, lower `nvme_core.io_timeout` on the instance, or use [`ebs-volume-io-error-injection`](../ebs-volume-io-error-injection/README.md).
+On Amazon Linux 2023 the timeout that applies to an EBS volume is the per-device value in `/sys/block/<device>/queue/io_timeout` (milliseconds). A udev rule (`70-ec2-nvme-devices.rules`) sets it to the maximum for every EBS device, so the `nvme_core.io_timeout` boot parameter does not change it: in a test with `nvme_core.io_timeout=30` on the kernel command line, the EBS devices still had the maximum. With the per-device value set to 5000 (5 seconds) and a pause of 120 seconds, synced writes blocked for about 30 seconds, then one returned `EIO`, later writes blocked again, and ext4 with `errors=remount-ro` ended read-only (`EROFS`). With the same 5 seconds and a pause of 28 seconds, writes only blocked and then completed. Plan for a pause several times longer than the timeout.
+
+This guidance applies only when `nvme_core.io_timeout` is lower than the maximum. If `nvme_core.io_timeout` is at its maximum, `4294967295` on the test instance, the driver never fails the request. A pause then only stalls I/O for its whole duration and never returns an error (`EIO`), however long the duration is. To test the error path, lower the per-device timeout on the instance, or use [`ebs-volume-io-error-injection`](../ebs-volume-io-error-injection/README.md).
 
 Read the value on an instance of the application:
 
 ```bash
 cat /sys/module/nvme_core/parameters/io_timeout
+cat /sys/block/nvme1n1/queue/io_timeout
 ```
 
 See [NVMe I/O operation timeout for Amazon EBS volumes](https://docs.aws.amazon.com/ebs/latest/userguide/timeout-nvme-ebs-volumes.html) and [Pause I/O fault injection](https://docs.aws.amazon.com/ebs/latest/userguide/ebs-fis-pause-io.html).
