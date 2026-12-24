@@ -1,0 +1,39 @@
+{
+    "Version": "2012-10-17",
+    "Statement": [
+        {
+            "Sid": "SendTheErrorModeDocument",
+            "Effect": "Allow",
+            "Action": [
+                "ssm:SendCommand"
+            ],
+            "Resource": [
+                "arn:aws:ssm:<YOUR REGION>:<YOUR AWS ACCOUNT>:document/EbsVolumeErrorModes"
+            ]
+        },
+        {
+            "Sid": "SendToTaggedInstances",
+            "Effect": "Allow",
+            "Action": [
+                "ssm:SendCommand"
+            ],
+            "Resource": [
+                "arn:aws:ec2:*:*:instance/*"
+            ],
+            "Condition": {
+                "StringEquals": {
+                    "aws:ResourceTag/FIS-Ready": "True"
+                }
+            }
+        },
+        {
+            "Sid": "TrackAndCancelTheCommand",
+            "Effect": "Allow",
+            "Action": [
+                "ssm:ListCommands",
+                "ssm:CancelCommand"
+            ],
+            "Resource": "*"
+        }
+    ]
+}

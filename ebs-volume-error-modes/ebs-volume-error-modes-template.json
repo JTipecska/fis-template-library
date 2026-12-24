@@ -1,0 +1,38 @@
+{
+    "description": "Inject a volume error mode below the file system of a self-managed database on an Amazon EBS volume",
+    "targets": {
+        "DatabaseInstances": {
+            "resourceType": "aws:ec2:instance",
+            "resourceTags": {
+                "FIS-Ready": "True"
+            },
+            "selectionMode": "ALL"
+        }
+    },
+    "actions": {
+        "InjectVolumeErrorMode": {
+            "actionId": "aws:ssm:send-command",
+            "parameters": {
+                "documentArn": "arn:aws:ssm:<YOUR REGION>:<YOUR AWS ACCOUNT>:document/EbsVolumeErrorModes",
+                "documentParameters": "{\"MountPoint\": \"/data\", \"FaultMode\": \"write-errors\", \"DurationSeconds\": \"120\", \"LatencyMilliseconds\": \"200\", \"IntermittentUpSeconds\": \"5\", \"IntermittentDownSeconds\": \"5\", \"PostCheckScript\": \"\"}",
+                "duration": "PT5M"
+            },
+            "targets": {
+                "Instances": "DatabaseInstances"
+            }
+        }
+    },
+    "stopConditions": [
+        {
+            "source": "none"
+        }
+    ],
+    "roleArn": "arn:aws:iam::<YOUR AWS ACCOUNT>:role/<YOUR ROLE NAME>",
+    "tags": {
+        "Name": "ebs-volume-error-modes"
+    },
+    "experimentOptions": {
+        "accountTargeting": "single-account",
+        "emptyTargetResolutionMode": "fail"
+    }
+}

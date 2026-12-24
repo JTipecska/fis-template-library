@@ -20,7 +20,7 @@ The native FIS actions for EBS (`aws:ebs:pause-volume-io` and `aws:ebs:volume-io
 | `io-stall` | Freezes the file system at `MountPoint` on the writer instance with `fsfreeze`, holds, then ends the freeze | Single-AZ and Multi-AZ | Writes block with no error, and complete when the freeze ends |
 | `standby-change` | Moves the standby replica to another Availability Zone with `ModifyVolume`, holds, then moves it back | Multi-AZ only | No effect on writes. `FailoverVolumes` is rejected with `FailoverNotAllowed` until the standby has caught up |
 
-The native actions work on single-AZ volumes only. To test a write stall at the EBS layer on single-AZ volumes, use [`ebs-volume-pause-io`](../ebs-volume-pause-io/README.md). To test slow I/O, use [`ebs-volume-io-latency`](../ebs-volume-io-latency/README.md). Both select all tagged volumes in one Availability Zone.
+The native actions work on single-AZ volumes only. To test a write stall at the EBS layer on single-AZ volumes, use [`ebs-volume-pause-io`](../ebs-volume-pause-io/README.md). To test slow I/O, use [`ebs-volume-io-latency`](../ebs-volume-io-latency/README.md). Both select all tagged volumes in one Availability Zone. To make a volume that stays attached return write errors, read errors, slow I/O or no answer to a self-managed database, including on Multi-AZ volumes, use [`ebs-volume-error-modes`](../ebs-volume-error-modes/README.md).
 
 ## Hypothesis
 
