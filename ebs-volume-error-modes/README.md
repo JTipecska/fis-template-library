@@ -106,7 +106,7 @@ The experiment has one action, `aws:ssm:send-command`, which runs the Command do
 2. **InjectFault** saves the current device-mapper table, starts the watchdog as a systemd unit, suspends the device, loads the table for the fault mode and resumes the device. For `stall` it leaves the device suspended. It then waits for `DurationSeconds` and loads the saved table again.
 3. **RestoreAndCollect** restores the device if the previous step did not, and prints the fault times, the mount state, the result of one synced write to the file system, the kernel messages of the device-mapper device and the file system, and the number of error messages of the EBS device. It then runs `PostCheckScript` when one is set.
 
-The watchdog runs outside the Systems Manager command. It restores the device when the command ends for any reason, for example when you stop the experiment, and no later than `DurationSeconds` plus 60 seconds after the fault step starts. In testing, a stopped experiment had the volume working again in less than one second.
+The watchdog runs outside the Systems Manager command. It restores the device when the command ends for any reason, for example when you stop the experiment, and no later than `DurationSeconds` plus 60 seconds after the fault step starts. In testing, a stopped experiment had the volume working again about one second after the stop request.
 
 The experiment restores the device. It does not restore the file system or the database. After an error mode, the file system can be read-only or shut down and the database can be stopped, which is the state that your recovery procedure has to handle. The line `Synced write test after the restore` in the output tells you whether the file system accepts writes again.
 
