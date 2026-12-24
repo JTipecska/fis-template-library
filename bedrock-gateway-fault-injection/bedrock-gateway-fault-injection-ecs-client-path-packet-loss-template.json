@@ -1,0 +1,54 @@
+{
+    "description": "Injects packet loss into IPv4 egress from tagged ECS tasks to the regional Amazon Bedrock Runtime endpoint without changing the gateway or application configuration. Use this template to test timeout, retry, and fallback behavior on the existing client path.",
+    "roleArn": "arn:aws:iam::<YOUR AWS ACCOUNT>:role/<YOUR ROLE NAME>",
+    "actions": {
+        "impairBedrockClientPath": {
+            "actionId": "aws:ecs:task-network-packet-loss",
+            "description": "Adds bounded packet loss to IPv4 traffic from the selected ECS task to the Bedrock Runtime endpoint",
+            "parameters": {
+                "duration": "PT10M",
+                "lossPercent": "100",
+                "sources": "bedrock-runtime.<YOUR REGION>.amazonaws.com",
+                "installDependencies": "true",
+                "useEcsFaultInjectionEndpoints": "true"
+            },
+            "targets": {
+                "Tasks": "ecsTasksForClientPath"
+            }
+        }
+    },
+    "stopConditions": [
+        {
+            "source": "aws:cloudwatch:alarm",
+            "value": "arn:aws:cloudwatch:<YOUR REGION>:<YOUR AWS ACCOUNT>:alarm:<YOUR APPLICATION ERROR RATE ALARM NAME>"
+        }
+    ],
+    "targets": {
+        "ecsTasksForClientPath": {
+            "resourceType": "aws:ecs:task",
+            "resourceTags": {
+                "FIS-Ready": "True"
+            },
+            "filters": [
+                {
+                    "path": "LastStatus",
+                    "values": ["RUNNING"]
+                },
+                {
+                    "path": "AvailabilityZone",
+                    "values": ["<YOUR TARGET AZ>"]
+                }
+            ],
+            "selectionMode": "COUNT(1)"
+        }
+    },
+    "tags": {
+        "Name": "bedrock-gateway-fault-injection-ecs-client-path-packet-loss",
+        "Purpose": "resilience-testing",
+        "Environment": "test"
+    },
+    "experimentOptions": {
+        "accountTargeting": "single-account",
+        "emptyTargetResolutionMode": "fail"
+    }
+}

@@ -1,8 +1,8 @@
-# AWS Fault Injection Service Experiment: Bedrock Gateway Egress Fault Injection
+# AWS Fault Injection Service Experiment: Bedrock Gateway and Client-Path Fault Injection
 
 This is an experiment template for use with AWS Fault Injection Service (FIS) and fis-template-library-tooling. This experiment template requires deployment into your AWS account and requires resources in your AWS account to inject faults into.
 
-It injects Bedrock-accurate transient errors — HTTP 503 `ServiceUnavailableException`, 429 `ThrottlingException`, and 529 `overloaded_error` — at a temporary gateway provider/upstream target. The normal production path remains a direct gateway-to-Bedrock integration; the proxy is introduced only for the experiment window.
+It provides two deliberately separate fault modes. The direct client-path mode impairs IPv4 traffic from a tagged ECS task to the Bedrock Runtime endpoint without changing the gateway configuration. The proxy mode injects deterministic Bedrock-shaped HTTP 503 `ServiceUnavailableException`, 429 `ThrottlingException`, and 529 `overloaded_error` responses at a temporary gateway provider/upstream target. The normal production path remains a direct gateway-to-Bedrock integration.
 
 THIS TEMPLATE WILL INJECT REAL FAULTS! THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
 HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
@@ -11,57 +11,50 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ## Hypothesis
 
-When a configurable share of Bedrock calls return transient 503 / 429 / 529 errors at the temporary gateway egress target, the application and gateway remain available: retries with backoff succeed, fallbacks to an alternative model or geographic inference profile engage, and users do not see hard failures. When no fault rule matches, the proxy must call the real Bedrock model.
+When the existing client path to Bedrock is impaired, the application or gateway detects the primary degradation, applies bounded retries and backoff, and serves critical agent traffic through its designed fallback within the target time. The fallback must preserve required tool-call behavior and avoid duplicate side effects. The direct client-path mode tests this hypothesis without changing the gateway configuration. The proxy mode separately tests deterministic retry, fallback, and error-translation behavior by returning 503 / 429 / 529 responses at a temporary upstream target. When no proxy fault rule matches, the proxy must call the real Bedrock model.
 
-This experiment has separate least-privilege policies for the FIS role, SSM Automation role, and proxy workload role because those principals have different permissions. This follows the repository's existing multi-role experiment pattern; combining those permissions into one policy would weaken least privilege.
+This experiment has separate least-privilege policies for the proxy-response FIS role, direct ECS client-path FIS role, SSM Automation role, and proxy workload role because those principals and fault modes have different permissions. Combining those permissions would weaken least privilege.
 
 ## Prerequisites
 
 Before running this experiment, ensure that:
 
-1. You have the necessary permissions to execute the FIS experiment, run SSM Automation, and inspect application and Gateway metrics.
-2. The FIS and SSM roles use the policies in this directory.
-3. The proxy is deployed on ECS/Fargate or another reachable container runtime and exposes an HTTPS provider endpoint. The proxy must implement `POST /v1/chat/completions` and `GET /v1/models`.
-4. The proxy task role has SSM read access to `/bedrock-fis/<InjectorId>/*` and Bedrock invoke access to the approved model or inference-profile ARNs.
-5. The selected gateway is configured with the proxy HTTPS endpoint and the same model operation paths used by the application. During the experiment, this target temporarily replaces the direct Bedrock target.
-6. You have a CloudWatch alarm on application error rate or latency to use as the FIS stop condition.
+1. You have the necessary permissions to execute the FIS experiment, run SSM Automation where proxy mode is selected, and inspect application and Bedrock metrics.
+2. The proxy-response FIS role, direct ECS client-path FIS role, SSM Automation role, and proxy task role use the policies in this directory. Select the direct ECS policy for the network-action templates and the proxy-response policy for the SSM Automation template.
+3. You have selected one fault mode:
+   - **Direct client-path mode:** a tagged, running ECS task that is the actual Bedrock client, with `pidMode: task`, `enableFaultInjection: true`, a network mode other than `bridge`, Systems Manager management, and an ECS Agent version of at least `1.100.0` when using `flowsPercent`. The AWS FIS SSM sidecar must have enough memory to install its dependencies or use the AWS FIS non-root image.
+   - **Proxy mode:** a proxy deployed on ECS/Fargate or another reachable container runtime that exposes an HTTPS provider endpoint. The proxy must implement `POST /v1/chat/completions` and `GET /v1/models`.
+4. In proxy mode, the proxy task role has SSM read access to `/bedrock-fis/<InjectorId>/*` and Bedrock invoke access to the approved model or inference-profile ARNs.
+5. In proxy mode, the selected gateway is configured with the proxy HTTPS endpoint and the same model operation paths used by the application. During the experiment, this target temporarily replaces the direct Bedrock target.
+6. You have a CloudWatch alarm on application error rate or latency to use as the FIS stop condition. For a failover game day, also define the success threshold for fallback coverage, failover time, and TTFT before starting.
 7. For customer or production traffic, the proxy endpoint has an approved authentication design. An unauthenticated public endpoint is acceptable only for synthetic non-production proving data.
+8. For a fallback quota test, you know the primary and fallback source Regions, model or inference-profile IDs, expected peak input tokens, requested `max_tokens`, and required requests per minute.
+9. You have completed `fallback-test-contract.json` and run `preflight.py`. `preflight.py --aws-readonly` reads model availability, quota metadata, and the stop-condition alarm without requesting quota changes or changing routing.
+10. For an agentic workload, you have a tool-call correctness check and a method to detect duplicate side effects during retries and fallback.
 
 ## How it works
 
-The normal production configuration is a direct gateway-to-Bedrock integration. During the experiment, the selected gateway's provider/upstream endpoint is temporarily changed to the HTTPS ECS/Fargate proxy. The gateway continues using its existing application-facing contract, and the proxy returns a configured fault or creates a fresh SigV4 request to Bedrock.
+The normal production configuration is a direct gateway-to-Bedrock integration. The experiment offers two modes:
 
 ```text
-Normal production:
-Application -> AgentCore Gateway -> direct Bedrock provider target -> Bedrock
+Direct client-path mode:
+Application -> existing gateway/client path -> Bedrock
+                                      ^
+                                      FIS impairs the ECS client egress
 
-Experiment window:
-Application -> AgentCore Gateway -> direct proxy provider target
+Proxy-response mode:
+Application -> same gateway -> direct proxy provider target
                                    -> ECS/Fargate proxy -> Bedrock
 
 FIS -> SSM Automation -> SSM Parameter Store
        /bedrock-fis/{InjectorId}/*
 ```
 
-The proxy is not an invisible interceptor of the unchanged direct gateway-to-Bedrock connection. It is a temporary provider/upstream substitution. After the experiment, restore the selected gateway's direct Bedrock configuration. The proxy fails open to real Bedrock when inactive or when its SSM control plane is unavailable.
+Direct client-path mode leaves the gateway and application configuration unchanged and is the preferred mode for validating an existing fallback route. The included ECS template adds latency to IPv4 egress for the Bedrock Runtime source domain. Proxy-response mode temporarily substitutes a gateway provider/upstream endpoint and is intended for deterministic 503/429/529, retry, fallback, and error-envelope tests.
 
-An API Gateway HTTP API with IAM authorization, VPC Link, and a private ALB is **not required by AgentCore or by this experiment**. It is an optional hardened edge variant for environments that require an authenticated/private proxy endpoint. The core experiment requires only an HTTPS endpoint reachable by AgentCore and the provider contract described below.
+The proxy is not an invisible interceptor of the unchanged direct gateway-to-Bedrock connection. It is a temporary provider/upstream substitution. After proxy-response mode, restore the selected gateway's direct Bedrock configuration. The proxy fails open to real Bedrock when inactive or when its SSM control plane is unavailable.
 
-### Files
-
-| File | Purpose |
-|---|---|
-| `bedrock-gateway-fault-injection-architecture.md` | Direct-target experiment architecture and optional hardened-edge variant |
-| `bedrock-gateway-fault-injection-security-design.md` | Proxy authentication and optional edge security controls |
-| `bedrock-gateway-fault-injection-experiment-template.json` | FIS experiment template |
-| `bedrock-gateway-fault-injection-automation.yaml` | SSM Automation document (enable → hold → disable, with rollback) |
-| `bedrock-gateway-fault-injection-fis-role-iam-policy.json` | IAM policy for the FIS experiment role |
-| `bedrock-gateway-fault-injection-ssm-automation-role-iam-policy.json` | IAM policy for the SSM Automation role |
-| `bedrock-gateway-fault-injection-injector-task-role-iam-policy.json` | IAM policy for SSM reads and selected Bedrock invocations |
-| `bedrock-gateway-fault-injection-agentcore-gateway-role-iam-policy.json` | Optional `execute-api:Invoke` policy for the hardened edge variant |
-| `fis-iam-trust-relationship.json` / `ssm-iam-trust-relationship.json` | Trust policies for FIS and SSM |
-| `injector/` | ECS/Fargate proxy container (`app.py`, `Dockerfile`, `requirements.txt`) |
-| `litellm-test/` | Portable LiteLLM direct/proxy configs, local contract Compose setup, and runtime-independent smoke client |
+An API Gateway HTTP API with IAM authorization, VPC Link, and a private ALB is **not required by AgentCore or by this experiment**. It is an optional hardened edge variant for environments that require an authenticated/private proxy endpoint. The core proxy mode requires only an HTTPS endpoint reachable by AgentCore and the provider contract described below.
 
 ## Deploy the injector
 
@@ -102,9 +95,64 @@ Run it with these environment variables:
 
 The injector's task role needs read access to its own SSM subtree. When `PASSTHROUGH_MODE=forward` and `UPSTREAM_AUTH_MODE=sigv4` target Bedrock, it also needs `bedrock:InvokeModel` for each model or inference-profile ARN that the test is allowed to invoke. The shipped policy shows the least-privilege current-model matrix used in the live verification: Claude Opus 4.6 and GPT-6.1 Sol inference profiles, plus GPT-OSS 120B, Qwen3 Coder Next, DeepSeek V3.2, and Mistral Large 3. If your selected profile routes across Regions, include the profile ARN and each underlying foundation-model ARN required by the profile.
 
+## Direct client-path impairment mode
+
+Use the direct client-path mode when the question is whether the unchanged production gateway and application fail over when their Bedrock path becomes slow or unavailable. This mode does not use the proxy and does not change an AgentCore target or LiteLLM deployment:
+
+```text
+Application or LiteLLM -> existing gateway/client path -> Bedrock
+                                      ^
+                                      FIS impairs this task's egress
+```
+
+The included `bedrock-gateway-fault-injection-ecs-client-path-latency-template.json` and `bedrock-gateway-fault-injection-ecs-client-path-packet-loss-template.json` use ECS task network actions with `sources=bedrock-runtime.<YOUR REGION>.amazonaws.com`. They target only running ECS tasks tagged `FIS-Ready=True`, apply IPv4 egress impairment, and leave other destinations unaffected. The ECS task must use `pidMode: task`, set `enableFaultInjection: true`, use a network mode other than `bridge`, and be managed by Systems Manager. The root AWS FIS SSM sidecar image installs dependencies at startup, so allocate enough task memory or use the AWS FIS non-root image for the task architecture. IPv6 traffic is not affected by these actions. Use the Bedrock Runtime source endpoint called by the client; a cross-Region inference profile can process the request in another Region after the client reaches the source endpoint.
+
+For a packet-loss variant, copy the client-path template and replace the action with `aws:ecs:task-network-packet-loss`, using its `lossPercent`, `duration`, `sources`, and `useEcsFaultInjectionEndpoints` parameters. For ECS port blackholing, use `aws:ecs:task-network-blackhole-port` only when the broader impact to other HTTPS destinations is intentional. For Lambda, EC2, and EKS clients, use the platform's supported FIS or application-level fault-flag mechanism; this repository does not claim that the ECS action targets those runtimes.
+
+The direct mode is the preferred mode for validating failover on an unchanged production route. The proxy mode below remains useful for deterministic HTTP status, retry, and error-envelope tests, but it requires temporary provider/upstream substitution and therefore does not test an untouched direct gateway-to-Bedrock connection.
+
+## Game-day measurements and Bedrock readiness
+
+Before the fault starts, write a hypothesis such as: `If the primary path fails, the fallback serves 100% of critical traffic within 2 minutes and keeps p90 TTFT below the agreed target.` Record the primary and fallback source Regions, model or inference-profile IDs, retry settings, and the traffic load used.
+
+Size the fallback path before the game day. Check the matching bedrock-runtime quotas in the fallback source Region, including requests per minute and tokens per minute. For token quotas, account for input tokens plus requested `max_tokens` and the model-specific output-token burndown rate. Use `EstimatedTPMQuotaUsage` as a trend signal, not as the only sizing input. If the fallback calls from another source Region, check quotas there separately.
+
+Create equivalent CloudWatch coverage for primary and fallback paths. At minimum, review `InvocationThrottles`, `Invocations`, `InvocationClientErrors`, `InvocationServerErrors`, and `InvocationLatency`. Calculate throttle rate as:
+
+```text
+InvocationThrottles / (Invocations + InvocationThrottles)
+```
+
+Use metrics without the `ModelId` dimension as well as model-dimensioned metrics because requests that fail before model resolution can have no `ModelId`. For streaming calls, capture application-level TTFT and use Bedrock `TimeToFirstToken`; for non-streaming calls, use `InvocationLatency` and application end-to-end latency instead.
+
+During the run, record the time from fault start to primary degradation detection, fallback selection, first successful fallback response, and failback. Record fallback error rate and TTFT, verify that alarms and runbooks worked, then update the runbook and schedule the next game day. This mode separation and measurement plan follows the AWS [Bedrock failover game-day guidance](https://repost.aws/en/articles/ARCG49PlILSo27MyrbR2nWRQ/validating-amazon-bedrock-failover-for-generative-ai-workloads), [FIS actions reference](https://docs.aws.amazon.com/fis/latest/userguide/fis-actions-reference.html), [Bedrock runtime quotas](https://docs.aws.amazon.com/bedrock/latest/userguide/quotas-runtime.html), and [Bedrock runtime metrics](https://docs.aws.amazon.com/bedrock/latest/userguide/monitoring-runtime-metrics.html).
+
+## Files
+
+| File | Purpose |
+|---|---|
+| `bedrock-gateway-fault-injection-architecture.md` | Direct client-path and temporary provider-target architectures |
+| `bedrock-gateway-fault-injection-security-design.md` | Proxy authentication and optional edge security controls |
+| `bedrock-gateway-fault-injection-experiment-template.json` | Proxy-mode FIS experiment template |
+| `bedrock-gateway-fault-injection-ecs-client-path-latency-template.json` | Direct ECS client-path latency experiment template |
+| `bedrock-gateway-fault-injection-ecs-client-path-packet-loss-template.json` | Direct ECS client-path packet-loss experiment template |
+| `bedrock-gateway-fault-injection-automation.yaml` | Proxy-mode SSM Automation document (enable → hold → disable, with rollback) |
+| `bedrock-gateway-fault-injection-fis-role-iam-policy.json` | IAM policy for proxy-response FIS orchestration |
+| `bedrock-gateway-fault-injection-ecs-client-path-fis-role-iam-policy.json` | IAM policy for direct ECS client-path FIS actions |
+| `bedrock-gateway-fault-injection-ssm-automation-role-iam-policy.json` | IAM policy for the SSM Automation role |
+| `bedrock-gateway-fault-injection-injector-task-role-iam-policy.json` | IAM policy for SSM reads and selected Bedrock invocations |
+| `fallback-test-contract.example.json` | Example model, Region, quota, retry, and success contract |
+| `preflight.py` | Offline contract validation and optional read-only AWS model/quota checks |
+| `agentic-failover-game-day-runbook.md` | Baseline, fault, fallback, tool-call, recovery, and failback runbook |
+| `bedrock-gateway-fault-injection-agentcore-gateway-role-iam-policy.json` | Optional `execute-api:Invoke` policy for the hardened edge variant |
+| `fis-iam-trust-relationship.json` / `ssm-iam-trust-relationship.json` | Trust policies for FIS and SSM |
+| `injector/` | ECS/Fargate proxy container (`app.py`, `Dockerfile`, `requirements.txt`) |
+| `agentic-client/` | Agentic failover workload, task-role policy, ECS/FIS prerequisites, and tool-call test behavior |
+| `litellm-test/` | Portable LiteLLM direct/proxy configs, local contract Compose setup, and runtime-independent smoke client |
+
 ## Wire your gateway
 
-You only change the gateway's upstream endpoint for the duration of the experiment. The application is untouched.
+You only change the gateway's upstream endpoint for the duration of the proxy-mode experiment. The application is untouched.
 
 ### Option 1 — LiteLLM (self-hosted)
 
@@ -214,20 +262,27 @@ AgentCore -> API Gateway IAM -> VPC Link -> private ALB -> ECS/Fargate proxy -> 
 
 ## Configure and run the experiment
 
-### GatewayType and endpoint setup
+### Fault mode and gateway setup
 
-Choose one `GatewayType` for each experiment:
+Choose one fault mode before selecting the template:
 
-| GatewayType | Direct production configuration | Temporary experiment change |
-|---|---|---|
-| `agentcore` | AgentCore inference provider target -> Bedrock | Set the provider target endpoint to the proxy HTTPS endpoint |
-| `llm-proxy-ec2` | LiteLLM on EC2 -> Bedrock | Set the model deployment `api_base`/upstream to the proxy |
-| `llm-proxy-ecs` | LiteLLM on ECS -> Bedrock | Set the model deployment `api_base`/upstream to the proxy |
-| `llm-proxy-eks` | LiteLLM on EKS -> Bedrock | Set the model deployment `api_base`/upstream to the proxy |
+| Fault mode | Use when | Template or control path | Gateway change |
+|---|---|---|---|
+| `client-path` | Validate failover on the unchanged direct production route | `bedrock-gateway-fault-injection-ecs-client-path-latency-template.json` | None |
+| `proxy-response` | Test deterministic 503/429/529 handling, retries, and error translation | `bedrock-gateway-fault-injection-experiment-template.json` plus SSM Automation | Temporary provider/upstream substitution |
 
-The application remains unchanged. The gateway owner records the original direct Bedrock endpoint, changes the gateway/provider upstream for the experiment window, and restores it afterward. FIS and SSM do not change gateway configuration.
+For `client-path`, the reusable template currently targets ECS because `aws:ecs:task-network-latency` has ECS task prerequisites. Tag only the intended Bedrock client tasks with `FIS-Ready=True`, replace `<YOUR TARGET AZ>` and `<YOUR REGION>`, and keep the gateway's direct Bedrock configuration unchanged.
 
-The core setup requires an HTTPS proxy endpoint reachable by the selected gateway. For AgentCore, the proxy supports `GET /v1/models` and the configured inference operation paths. For LiteLLM, configure the same API path and response contract used by the model deployment. API Gateway IAM, VPC Link, and a private ALB are optional edge hardening, not prerequisites.
+For `proxy-response`, choose one gateway and runtime combination for each experiment:
+
+| GatewayType | WorkloadRuntime | Direct production configuration | Temporary experiment change |
+|---|---|---|---|
+| `agentcore` | `ecs` / `lambda` | AgentCore inference provider target -> Bedrock | Set the provider target endpoint to the proxy HTTPS endpoint |
+| `litellm` | `ecs` / `ec2` / `eks` | LiteLLM deployment -> Bedrock | Set the model deployment `api_base` or upstream to the proxy |
+
+The application remains unchanged. In proxy-response mode, the gateway owner records the original direct Bedrock endpoint, changes the gateway/provider upstream for the experiment window, and restores it afterward. FIS and SSM do not change gateway configuration.
+
+The proxy setup requires an HTTPS endpoint reachable by the selected gateway. For AgentCore, the proxy supports `GET /v1/models` and the configured inference operation paths. For LiteLLM, configure the same API path and response contract used by the model deployment. API Gateway IAM, VPC Link, and a private ALB are optional edge hardening, not prerequisites.
 
 ### The SSM path and `InjectorId`
 
@@ -260,13 +315,14 @@ or rollback.
 
 The FIS template orchestrates the fault; it does **not** create the gateway, proxy runtime, edge endpoint, IAM roles, or SSM document. Complete these steps once for each test environment:
 
-1. Choose `GatewayType`: `agentcore`, `llm-proxy-ec2`, `llm-proxy-ecs`, or `llm-proxy-eks`. Record the direct Bedrock provider/upstream configuration for rollback.
-2. Build and deploy the injector on ECS/Fargate or the customer's approved EC2/ECS/EKS runtime. Give it an HTTPS endpoint reachable by the selected gateway. Do not send customer or production prompts through an unauthenticated public edge.
-3. Give the proxy workload identity read access to only `/bedrock-fis/<InjectorId>/*` and invoke access to only the selected Bedrock resources using `bedrock-gateway-fault-injection-injector-task-role-iam-policy.json`.
-4. Configure the selected gateway to use the proxy endpoint temporarily:
+1. Choose `client-path` or `proxy-response`. For `client-path`, choose the actual `GatewayType` (`agentcore` or `litellm`) and `WorkloadRuntime` (`ecs`, `ec2`, `eks`, or `lambda`), then use the matching supported client-path template. Record the primary/fallback Regions, model or inference-profile IDs, expected traffic, and success thresholds. For `proxy-response`, choose the same gateway/runtime pair and record the direct Bedrock provider/upstream configuration for rollback.
+2. For `client-path`, tag only the intended running ECS Bedrock client task with `FIS-Ready=True`, confirm `pidMode: task`, non-`bridge` networking, Systems Manager management, and the required ECS Agent version. For `proxy-response`, build and deploy the injector on ECS/Fargate or the customer's approved EC2/ECS/EKS runtime and give it an HTTPS endpoint reachable by the selected gateway. Do not send customer or production prompts through an unauthenticated public edge.
+3. For `proxy-response`, give the proxy workload identity read access to only `/bedrock-fis/<InjectorId>/*` and invoke access to only the selected Bedrock resources using `bedrock-gateway-fault-injection-injector-task-role-iam-policy.json`.
+4. For `proxy-response`, configure the selected gateway to use the proxy endpoint temporarily:
    - AgentCore: update the direct inference provider target endpoint and preserve the operation/model mappings.
    - LiteLLM on EC2/ECS/EKS: update the model deployment's `api_base` or upstream URL.
-5. Create the SSM Automation document and its assume role. The assume role trusts `ssm.amazonaws.com` and uses `bedrock-gateway-fault-injection-ssm-automation-role-iam-policy.json`:
+   For `client-path`, do not change the gateway or application configuration.
+5. For `proxy-response`, create the SSM Automation document and its assume role. The assume role trusts `ssm.amazonaws.com` and uses `bedrock-gateway-fault-injection-ssm-automation-role-iam-policy.json`:
 
    ```bash
    aws ssm create-document \
@@ -278,21 +334,48 @@ The FIS template orchestrates the fault; it does **not** create the gateway, pro
    ```
 
    If the document already exists, use `aws ssm update-document` with the same content instead.
-6. Create the FIS role using `fis-iam-trust-relationship.json` and
-   `bedrock-gateway-fault-injection-fis-role-iam-policy.json`. Replace the placeholders in
-   `bedrock-gateway-fault-injection-experiment-template.json`, including `GatewayType`, the
-   automation document ARN, role ARNs, account, Region, injector id, and the CloudWatch stop-condition alarm ARN.
-7. Import the completed FIS JSON with the [FIS Template Library Tooling](https://github.com/aws-samples/fis-template-library-tooling).
+6. Copy and complete the fallback contract, then run the contract preflight before a live game day:
 
-### Run a bounded FIS experiment
+   ```bash
+   cp fallback-test-contract.example.json fallback-test-contract.json
+   python3 preflight.py --contract fallback-test-contract.json
+   ```
 
-The FIS action starts the Automation document. Its `documentParameters` are strings, so `Rules`
+   Replace every placeholder, then run the read-only AWS checks:
+
+   ```bash
+   python3 preflight.py --contract fallback-test-contract.json --aws-readonly
+   ```
+
+   The AWS read-only mode checks model availability, quota metadata, and the stop-condition alarm. It does not request quota increases or change routing.
+
+7. Create the FIS role using `fis-iam-trust-relationship.json`. Use `bedrock-gateway-fault-injection-fis-role-iam-policy.json` for proxy-response mode and `bedrock-gateway-fault-injection-ecs-client-path-fis-role-iam-policy.json` for direct ECS client-path mode. Replace the placeholders in the selected template, including the target AZ, Bedrock Runtime source Region, role ARN, and CloudWatch stop-condition alarm ARN.
+8. Import the completed FIS JSON with the [FIS Template Library Tooling](https://github.com/aws-samples/fis-template-library-tooling).
+
+### Run the direct ECS client-path experiment
+
+Use the client-path template when you want to test the unchanged gateway route. Before starting, confirm the CloudWatch stop-condition alarm, baseline error rate and latency, fallback quota, and the expected failover and TTFT thresholds. Start with a short duration and one tagged task:
+
+```bash
+aws fis start-experiment \
+  --experiment-template-id <YOUR ECS CLIENT-PATH TEMPLATE ID> \
+  --region <YOUR REGION>
+```
+
+The latency template is the first direct-path test. Repeat the same run with `bedrock-gateway-fault-injection-ecs-client-path-packet-loss-template.json` after the latency case passes. During each run, capture the fault start time, primary alarm time, fallback selection time, first successful fallback response, fallback error rate, p90 or p99 latency, TTFT for streaming calls, tool-call completion, and failback time. The FIS action affects IPv4 egress from the selected ECS task only for the configured Bedrock Runtime source domain. Stop the experiment if the application alarm reaches `ALARM` or if the agreed safety threshold is breached.
+
+Use the `agentic-failover-game-day-runbook.md` to check retry limits, fallback correctness, tool-call duplication, and recovery behavior.
+
+### Run a bounded proxy-response experiment
+
+Use the proxy-response template only after the gateway owner has recorded the direct configuration and completed the temporary endpoint substitution. The FIS action starts the Automation document. Its `documentParameters` are strings, so `Rules`
 must be passed as an escaped JSON string, not as a JSON array nested directly in the outer FIS
 JSON. The supported parameters are:
 
 | Parameter | Purpose |
 |---|---|
-| `GatewayType` | `agentcore` / `llm-proxy-ec2` / `llm-proxy-ecs` / `llm-proxy-eks`; setup context only. The gateway owner changes and restores the endpoint. |
+| `GatewayType` | `agentcore` / `litellm`; setup context only. The gateway owner changes and restores the endpoint. |
+| `WorkloadRuntime` | `ecs` / `ec2` / `eks` / `lambda`; setup context only. |
 | `InjectorId` | Selects the `/bedrock-fis/{InjectorId}/` subtree; must match `INJECTOR_ID`. |
 | `FaultType` | Global fallback fault: `503`, `429`, or `529`. |
 | `FaultRate` | Global fallback probability from `0.0` to `1.0`. |
@@ -304,7 +387,7 @@ JSON. The supported parameters are:
 A flat-mode example is already present in the template:
 
 ```json
-"documentParameters": "{\"GatewayType\": \"<YOUR GATEWAY TYPE>\", \"InjectorId\": \"<YOUR INJECTOR ID>\", \"FaultType\": \"503\", \"FaultRate\": \"0.5\", \"LatencyMs\": \"0\", \"Rules\": \"\", \"DurationSeconds\": \"900\", \"AutomationAssumeRole\": \"arn:aws:iam::<YOUR AWS ACCOUNT>:role/<YOUR SSM AUTOMATION IAM ROLE NAME>\"}"
+"documentParameters": "{\"GatewayType\": \"<YOUR GATEWAY TYPE>\", \"WorkloadRuntime\": \"<YOUR WORKLOAD RUNTIME>\", \"InjectorId\": \"<YOUR INJECTOR ID>\", \"FaultType\": \"503\", \"FaultRate\": \"0.5\", \"LatencyMs\": \"0\", \"Rules\": \"\", \"DurationSeconds\": \"900\", \"AutomationAssumeRole\": \"arn:aws:iam::<YOUR AWS ACCOUNT>:role/<YOUR SSM AUTOMATION IAM ROLE NAME>\"}"
 ```
 
 To use per-model rules through FIS, replace the empty `Rules` value with an escaped string such as:
@@ -429,6 +512,23 @@ With the proxy inactive, a real `openai.gpt-oss-120b-1:0` request returned HTTP 
 
 The responses included the expected fault headers and `Retry-After`. The public proving service was restored to its safe echo-mode task definition after the test; the direct-test Gateway and target resources remain available. No resources were deleted.
 
+## Direct client-path live verification
+
+The direct ECS client-path templates were registered and run in the dedicated non-production test environment using an agentic client task with `enableFaultInjection=true`, `pidMode=task`, an AWS FIS SSM sidecar, and a task tag of `FIS-Ready=True`.
+
+The packet-loss run and the latency run both completed through AWS FIS. During the fault windows:
+
+- Primary Bedrock calls timed out with `ConnectTimeoutError`.
+- The client selected the alternate source Region.
+- Fallback Bedrock calls succeeded.
+- The agent completed the deterministic tool call on the fallback route.
+- The application-impact stop alarm remained `OK`.
+- FIS rolled back the network fault at the end of each experiment.
+
+The live workload creates a fresh Bedrock Runtime client for every attempt so an established HTTP connection cannot hide a newly injected client-path fault. The live task uses an active model selected from the account's current model catalog; the reusable template does not hard-code that live model.
+
+The live test also confirmed two AWS ECS FIS prerequisites that are easy to miss: `enableFaultInjection=true` is required in the task definition, and the root SSM sidecar needs enough memory to install its dependencies. The task-role and FIS-role policies include the SSM registration and command-monitoring permissions required by the AWS ECS FIS task-action documentation.
+
 ## Optional hardened edge
 
 
@@ -514,7 +614,7 @@ cd injector
 # Build natively for your target architecture (example: arm64).
 docker build --platform linux/arm64 -t bedrock-gateway-fault-injector:latest .
 
-docker run -p 8080:8080 \
+docker run -p 127.0.0.1:8080:8080 \
   -e INJECTOR_ID=<your-injector-id> \
   -e AWS_REGION=<your-region> \
   -e PASSTHROUGH_MODE=forward \
@@ -530,7 +630,7 @@ Runtime options to pick a host: run it alongside/behind your gateway (ECS/Fargat
 
 ## Stop Conditions
 
-This template references a placeholder CloudWatch alarm ARN for your application's error-rate or latency alarm as its stop condition; replace it with your own, or set the stop condition `source` to `none` to disable. Because the injector fails open, stopping the experiment (or the automation's rollback) returns the gateway to clean pass-through within the injector's cache TTL.
+The templates include a placeholder CloudWatch alarm stop condition. Replace it with an application error-rate or latency alarm before running. For a failover game day, use an alarm that detects primary degradation and a separate success criterion for fallback coverage, failover time, and TTFT. In proxy-response mode, the SSM Automation writes `active=false` on normal completion, cancellation, or failure. In client-path mode, FIS restores the network state when the action duration ends or the experiment stops.
 
 Stop conditions are based on an AWS CloudWatch alarm based on an operational or 
 business metric requiring an immediate end of the fault injection. This 
@@ -539,11 +639,12 @@ and does not include stop conditions by default.
 
 ## Next Steps
 As you adapt this scenario to your needs, we recommend:
-1. Creating CloudWatch alarms on your application's end-to-end error rate and p99 latency, and wiring one as the experiment stop condition.
-2. Observing retry counts, success-after-retry, and fallback-model / second-profile invocations during the run.
-3. Using CloudTrail `additionalEventData.inferenceRegion` to show which Region served each call, demonstrating that CRIS does not fail over off an impaired placement.
-4. Starting at a low `FaultRate` and short `DurationSeconds`, then increasing as confidence grows.
-5. Running `503` first (the primary transient signal), then `429` and `529`, to cover the full set of errors the official Bedrock guidance says to retry.
+1. Confirming the fallback model or inference profile is available in the fallback source Region and sizing its requests-per-minute and tokens-per-minute quotas for peak traffic.
+2. Creating CloudWatch alarms for throttle rate, `InvocationClientErrors`, `InvocationServerErrors`, p90/p99 `InvocationLatency`, and streaming `TimeToFirstToken` where applicable, for both primary and fallback paths.
+3. Defining a game-day hypothesis with measurable fallback coverage, maximum failover time, fallback error rate, TTFT, and failback time.
+4. Using the direct ECS client-path template first when you need to validate the unchanged gateway route; use proxy-response mode for deterministic HTTP error handling.
+5. Starting with a low fault duration and one tagged client task, then increasing scope only after the stop condition, runbook, and rollback have been verified.
+6. Updating the runbook with the measured results and scheduling the next game day.
 
 ## Import Experiment
 You can import the json experiment template into your AWS account via cli or aws cdk. For step by step instructions on how, [click here](https://github.com/aws-samples/fis-template-library-tooling).

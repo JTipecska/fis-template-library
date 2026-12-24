@@ -1,5 +1,5 @@
 {
-  "description": "Inject Bedrock-accurate HTTP 503, 429, or 529 responses at a temporary gateway provider/upstream proxy running on ECS/Fargate or an equivalent runtime, controlled through SSM Automation. The proxy passes non-faulted requests to real Bedrock.",
+  "description": "Inject Bedrock-accurate HTTP 503, 429, or 529 responses at a temporary AgentCore or LiteLLM provider/upstream proxy, controlled through SSM Automation. The proxy passes non-faulted requests to real Bedrock. This is the deterministic proxy-response mode; direct ECS client-path impairment uses the separate network-action templates.",
   "targets": {},
   "actions": {
     "injectBedrockGatewayFault": {
@@ -8,7 +8,7 @@
       "parameters": {
         "maxDuration": "PT1H",
         "documentArn": "arn:aws:ssm:<YOUR REGION>:<YOUR AWS ACCOUNT>:document/<YOUR AUTOMATION DOCUMENT NAME>",
-        "documentParameters": "{\"GatewayType\": \"<YOUR GATEWAY TYPE>\", \"InjectorId\": \"<YOUR INJECTOR ID>\", \"FaultType\": \"503\", \"FaultRate\": \"0.5\", \"LatencyMs\": \"0\", \"Rules\": \"\", \"DurationSeconds\": \"900\", \"AutomationAssumeRole\": \"arn:aws:iam::<YOUR AWS ACCOUNT>:role/<YOUR SSM AUTOMATION IAM ROLE NAME>\"}"
+        "documentParameters": "{\"GatewayType\": \"<YOUR GATEWAY TYPE>\", \"WorkloadRuntime\": \"<YOUR WORKLOAD RUNTIME>\", \"InjectorId\": \"<YOUR INJECTOR ID>\", \"FaultType\": \"503\", \"FaultRate\": \"0.5\", \"LatencyMs\": \"0\", \"Rules\": \"\", \"DurationSeconds\": \"900\", \"AutomationAssumeRole\": \"arn:aws:iam::<YOUR AWS ACCOUNT>:role/<YOUR SSM AUTOMATION IAM ROLE NAME>\"}"
       },
       "targets": {}
     }

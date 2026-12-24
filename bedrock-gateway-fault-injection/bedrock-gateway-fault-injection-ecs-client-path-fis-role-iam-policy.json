@@ -1,0 +1,55 @@
+{
+    "Version": "2012-10-17",
+    "Statement": [
+        {
+            "Sid": "AllowFISToDescribeTaggedECSTasks",
+            "Effect": "Allow",
+            "Action": [
+                "ecs:DescribeTasks",
+                "ecs:DescribeContainerInstances",
+                "ecs:ListTasks",
+                "tag:GetResources"
+            ],
+            "Resource": "*"
+        },
+        {
+            "Sid": "AllowFISToDescribeECSNetworkContext",
+            "Effect": "Allow",
+            "Action": [
+                "ec2:DescribeInstances",
+                "ec2:DescribeSubnets"
+            ],
+            "Resource": "*"
+        },
+        {
+            "Sid": "AllowFISToRunECSNetworkLatencyDocument",
+            "Effect": "Allow",
+            "Action": "ssm:SendCommand",
+            "Resource": [
+                "arn:aws:ssm:<YOUR REGION>:<YOUR AWS ACCOUNT>:managed-instance/*",
+                "arn:aws:ssm:<YOUR REGION>::document/AWSFIS-Run-Network-Latency-ECS",
+                "arn:aws:ssm:<YOUR REGION>::document/AWSFIS-Run-Network-Latency-Sources",
+                "arn:aws:ssm:<YOUR REGION>::document/AWSFIS-Run-Network-Packet-Loss-ECS",
+                "arn:aws:ssm:<YOUR REGION>::document/AWSFIS-Run-Network-Packet-Loss-Sources"
+            ]
+        },
+        {
+            "Sid": "AllowFISToManageECSNetworkCommand",
+            "Effect": "Allow",
+            "Action": [
+                "ssm:ListCommands",
+                "ssm:ListCommandInvocations",
+                "ssm:GetCommandInvocation",
+                "ssm:DescribeInstanceInformation",
+                "ssm:CancelCommand"
+            ],
+            "Resource": "*"
+        },
+        {
+            "Sid": "AllowFISToReadCloudWatchAlarmForStopCondition",
+            "Effect": "Allow",
+            "Action": "cloudwatch:DescribeAlarms",
+            "Resource": "*"
+        }
+    ]
+}

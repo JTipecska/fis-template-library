@@ -1,0 +1,41 @@
+{
+  "name": "bedrock-agentic-failover",
+  "gateway_type": "agentcore",
+  "workload_runtime": "ecs",
+  "primary": {
+    "source_region": "<YOUR PRIMARY SOURCE REGION>",
+    "model_id": "<YOUR PRIMARY MODEL OR INFERENCE PROFILE ID>",
+    "bedrock_endpoint": "bedrock-runtime.<YOUR PRIMARY SOURCE REGION>.amazonaws.com"
+  },
+  "fallback": {
+    "strategy": "alternate-source-region",
+    "source_region": "<YOUR FALLBACK SOURCE REGION>",
+    "model_id": "<YOUR FALLBACK MODEL OR INFERENCE PROFILE ID>",
+    "bedrock_endpoint": "bedrock-runtime.<YOUR FALLBACK SOURCE REGION>.amazonaws.com"
+  },
+  "traffic": {
+    "peak_requests_per_minute": 60,
+    "peak_input_tokens_per_minute": 100000,
+    "max_tokens_per_request": 2000,
+    "streaming": true,
+    "critical_traffic_fraction": 1.0
+  },
+  "retry": {
+    "max_attempts": 3,
+    "initial_backoff_ms": 250,
+    "max_backoff_ms": 4000,
+    "jitter": true,
+    "retryable_statuses": [429, 503, 529]
+  },
+  "success_criteria": {
+    "max_failover_seconds": 120,
+    "max_fallback_error_rate": 0.01,
+    "max_p90_ttft_ms": 5000,
+    "max_failback_seconds": 300
+  },
+  "observability": {
+    "stop_condition_alarm_arn": "arn:aws:cloudwatch:<YOUR REGION>:<YOUR AWS ACCOUNT>:alarm:<YOUR ALARM NAME>",
+    "record_cloudtrail_inference_region": true,
+    "require_tool_call_completion": true
+  }
+}

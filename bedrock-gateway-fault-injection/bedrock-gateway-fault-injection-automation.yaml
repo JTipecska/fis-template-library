@@ -1,5 +1,5 @@
 schemaVersion: '0.3'
-description: 'Run a bounded fault-injection experiment against a gateway egress proxy by toggling its SSM configuration (enable, hold, disable, with rollback). GatewayType records whether the setup is AgentCore or LiteLLM on EC2/ECS/EKS; the gateway owner changes and restores the provider/upstream endpoint separately. The injector reads /bedrock-fis/{InjectorId}/* and fails open to real Bedrock pass-through when inactive or absent.'
+description: 'Run a bounded proxy-response fault-injection experiment by toggling the injector SSM configuration (enable, hold, disable, with rollback). GatewayType identifies the AgentCore or LiteLLM contract and WorkloadRuntime identifies the client runtime. The gateway owner changes and restores the provider/upstream endpoint separately. The injector reads /bedrock-fis/{InjectorId}/* and fails open to real Bedrock pass-through when inactive or absent.'
 assumeRole: '{{ AutomationAssumeRole }}'
 
 parameters:
@@ -8,13 +8,20 @@ parameters:
     description: 'Injector id (used as the /bedrock-fis/{injector_id}/ SSM parameter prefix; must equal the injector container INJECTOR_ID env var)'
   GatewayType:
     type: String
-    description: 'Gateway setup being tested; context only. The gateway owner changes and restores the provider/upstream endpoint.'
+    description: 'Gateway contract being tested; context only. The gateway owner changes and restores the provider/upstream endpoint in proxy-response mode.'
     default: 'agentcore'
     allowedValues:
       - 'agentcore'
-      - 'llm-proxy-ec2'
-      - 'llm-proxy-ecs'
-      - 'llm-proxy-eks'
+      - 'litellm'
+  WorkloadRuntime:
+    type: String
+    description: 'Client workload runtime; context only. Direct client-path actions have runtime-specific prerequisites.'
+    default: 'ecs'
+    allowedValues:
+      - 'ecs'
+      - 'ec2'
+      - 'eks'
+      - 'lambda'
   FaultType:
     type: String
     description: 'Which Bedrock-accurate transient error to emit'
@@ -55,6 +62,18 @@ mainSteps:
       Api: PutParameter
       Name: '/bedrock-fis/{{ InjectorId }}/gateway_type'
       Value: '{{ GatewayType }}'
+      Type: String
+      Overwrite: true
+
+  - name: SetWorkloadRuntime
+    action: 'aws:executeAwsApi'
+    onFailure: 'Abort'
+    onCancel: 'Abort'
+    inputs:
+      Service: ssm
+      Api: PutParameter
+      Name: '/bedrock-fis/{{ InjectorId }}/workload_runtime'
+      Value: '{{ WorkloadRuntime }}'
       Type: String
       Overwrite: true
 
@@ -177,6 +196,7 @@ mainSteps:
       Api: DeleteParameters
       Names:
         - '/bedrock-fis/{{ InjectorId }}/gateway_type'
+        - '/bedrock-fis/{{ InjectorId }}/workload_runtime'
         - '/bedrock-fis/{{ InjectorId }}/active'
         - '/bedrock-fis/{{ InjectorId }}/fault_rate'
         - '/bedrock-fis/{{ InjectorId }}/fault_type'
@@ -207,6 +227,7 @@ mainSteps:
       Api: DeleteParameters
       Names:
         - '/bedrock-fis/{{ InjectorId }}/gateway_type'
+        - '/bedrock-fis/{{ InjectorId }}/workload_runtime'
         - '/bedrock-fis/{{ InjectorId }}/active'
         - '/bedrock-fis/{{ InjectorId }}/fault_rate'
         - '/bedrock-fis/{{ InjectorId }}/fault_type'

@@ -4,15 +4,22 @@
 
 Allow only the intended gateway integration to reach the fault proxy, allow the proxy to invoke only approved Bedrock models, and allow FIS to change only the proxy's bounded fault configuration. The required authentication edge depends on `GatewayType`; the core FIS experiment does not assume API Gateway.
 
-## Gateway parameterization and trust boundaries
+## Fault modes and trust boundaries
 
-`GatewayType` is one of `agentcore`, `llm-proxy-ec2`, `llm-proxy-ecs`, or `llm-proxy-eks`. It identifies who owns the upstream endpoint change:
+The direct client-path mode and proxy-response mode have different control planes:
+
+- **Direct client-path mode:** FIS targets the actual ECS Bedrock client task and adds latency to the Bedrock Runtime egress. The gateway configuration, proxy, and application credentials are unchanged. The task must be Systems Manager managed, use `pidMode: task`, set `enableFaultInjection: true`, use a network mode other than `bridge`, and give the root SSM sidecar enough memory for dependency installation or use the AWS FIS non-root image. The direct ECS FIS role needs the action-specific ECS, EC2, SSM, tag-resolution, and command-monitoring permissions in the direct policy.
+- **Proxy-response mode:** FIS starts SSM Automation, which writes the proxy's bounded SSM namespace. The gateway owner separately changes and restores the provider/upstream endpoint. The proxy edge and workload permissions described below apply only to this mode.
+
+The direct mode is the preferred mode for validating an unchanged production route. It does not make the proxy an implicit production dependency.
+
+`GatewayType` is `agentcore` or `litellm`; `WorkloadRuntime` is `ecs`, `ec2`, `eks`, or `lambda`. The direct client-path mode targets the workload runtime and leaves the gateway configuration unchanged. Proxy-response mode changes the gateway provider/upstream endpoint for a bounded test window:
 
 1. **Application boundary:** the application keeps using its existing gateway endpoint and authentication.
-2. **Gateway boundary:** AgentCore changes its inference-provider target endpoint, or LiteLLM changes the model deployment's upstream/API base, for the controlled experiment window.
+2. **Gateway boundary:** AgentCore changes its inference-provider target endpoint, or LiteLLM changes the model deployment's upstream/API base, only in proxy-response mode.
 3. **Proxy edge boundary:** the proxy HTTPS endpoint uses the approved service-to-service authentication design for the gateway. Network reachability alone is not authorization for restricted traffic.
 4. **Runtime boundary:** the ECS/Fargate, EC2, or EKS workload identity uses only SSM read and approved Bedrock invoke permissions.
-5. **Experiment-control boundary:** FIS assumes its FIS role, starts SSM Automation, and passes the Automation role. The Automation role writes only `/bedrock-fis/{InjectorId}/*`.
+5. **Experiment-control boundary:** FIS assumes its mode-specific FIS role. Proxy-response mode starts SSM Automation; direct ECS mode invokes the ECS network action.
 
 ## LiteLLM-specific trust boundary
 
@@ -28,7 +35,7 @@ The direct LiteLLM deployment and the proxy deployment therefore have separate I
 
 ### Gateway and proxy authentication
 
-For `agentcore`, configure the documented AgentCore outbound credential provider for the provider target. If the proxy endpoint is restricted, it must validate the configured caller identity. For `llm-proxy-ec2`, `llm-proxy-ecs`, and `llm-proxy-eks`, use the existing approved service-to-service authentication mechanism for that deployment. Do not treat an ALB security group or an allowlisted IP as caller authentication.
+For `agentcore`, configure the documented AgentCore outbound credential provider for the provider target. If the proxy endpoint is restricted, it must validate the configured caller identity. For `litellm`, use the existing approved service-to-service authentication mechanism for the deployment. Do not treat an ALB security group or an allowlisted IP as caller authentication.
 
 The optional API Gateway edge variant uses `execute-api:Invoke` on the AgentCore Gateway execution role and is documented separately. It is not required by the direct provider-target experiment.
 
@@ -47,9 +54,11 @@ The workload identity must not have `ssm:PutParameter`, `ssm:DeleteParameter`, `
 
 The Automation role can write, read, and delete parameters only below the selected `InjectorId` path. It does not modify the gateway configuration, ECS/EC2/EKS service, network controls, or Bedrock permissions.
 
-### FIS experiment role
+### FIS experiment roles
 
-The FIS role can start, stop, and inspect the named SSM Automation document and read the configured CloudWatch alarm for the stop condition. It can pass only the named SSM Automation role to `ssm.amazonaws.com`.
+For proxy-response mode, the proxy-response FIS role can start, stop, and inspect the named SSM Automation document and read the configured CloudWatch alarm for the stop condition. It can pass only the named SSM Automation role to `ssm.amazonaws.com`.
+
+For the direct ECS client-path template, the separate direct ECS FIS role needs the documented task-network action permissions: `ecs:DescribeTasks`, `ecs:DescribeContainerInstances`, `ec2:DescribeInstances`, `ec2:DescribeSubnets`, `ssm:SendCommand`, `ssm:ListCommands`, and `ssm:CancelCommand`. The template restricts target resolution to running ECS tasks tagged `FIS-Ready=True`; tag only the intended Bedrock client tasks.
 
 ## Optional hardened edge controls
 
@@ -82,7 +91,15 @@ These controls are not required for the core direct provider-target experiment. 
 
 ## Verification gates
 
-Before enabling forward mode:
+Before starting the direct ECS client-path mode:
+
+1. Confirm the AWS account, Region, selected ECS task, and fallback route.
+2. Confirm the task is tagged `FIS-Ready=True`, running, Systems Manager managed, uses `pidMode: task`, and uses a network mode other than `bridge`.
+3. Confirm the Bedrock Runtime source domain and that the expected fallback quota and CloudWatch stop alarm are ready.
+4. Confirm a baseline for primary error rate, latency, fallback coverage, and TTFT where applicable.
+5. Start with one task and a short duration, then record detection, fallback, recovery, and failback times.
+
+Before enabling proxy-response forward mode:
 
 1. Confirm the AWS account, Region, and `GatewayType`.
 2. Confirm the gateway's direct Bedrock endpoint and save the rollback configuration.
