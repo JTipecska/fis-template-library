@@ -8,7 +8,7 @@
       "parameters": {
         "maxDuration": "PT1H",
         "documentArn": "arn:aws:ssm:<YOUR REGION>:<YOUR AWS ACCOUNT>:document/<YOUR AUTOMATION DOCUMENT NAME>",
-        "documentParameters": "{\"GatewayType\": \"<YOUR GATEWAY TYPE>\", \"WorkloadRuntime\": \"<YOUR WORKLOAD RUNTIME>\", \"InjectorId\": \"<YOUR INJECTOR ID>\", \"FaultType\": \"503\", \"FaultRate\": \"0.5\", \"LatencyMs\": \"0\", \"Rules\": \"\", \"DurationSeconds\": \"900\", \"AutomationAssumeRole\": \"arn:aws:iam::<YOUR AWS ACCOUNT>:role/<YOUR SSM AUTOMATION IAM ROLE NAME>\"}"
+        "documentParameters": "{\"GatewayType\": \"<YOUR GATEWAY TYPE>\", \"WorkloadRuntime\": \"<YOUR WORKLOAD RUNTIME>\", \"InjectorId\": \"<YOUR INJECTOR ID>\", \"FaultType\": \"503\", \"FaultRate\": \"0.5\", \"LatencyMs\": \"0\", \"Rules\": \"[{\\\"model_pattern\\\":\\\"*\\\",\\\"fault_type\\\":\\\"503\\\",\\\"fault_rate\\\":1.0,\\\"latency_ms\\\":0}]\", \"DurationSeconds\": \"900\", \"AutomationAssumeRole\": \"arn:aws:iam::<YOUR AWS ACCOUNT>:role/<YOUR SSM AUTOMATION IAM ROLE NAME>\"}"
       },
       "targets": {}
     }

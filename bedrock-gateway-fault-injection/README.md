@@ -384,13 +384,13 @@ JSON. The supported parameters are:
 | `DurationSeconds` | Active fault window before the automation disables and cleans up. |
 | `AutomationAssumeRole` | ARN of the SSM Automation assume role. |
 
-A flat-mode example is already present in the template:
+A flat-mode example is already present in the template. The sample uses a wildcard rule because the SSM Automation API rejects an explicitly supplied empty `Rules` value. To use flat global mode instead, omit the `Rules` key from `documentParameters` so the Automation document default applies:
 
 ```json
-"documentParameters": "{\"GatewayType\": \"<YOUR GATEWAY TYPE>\", \"WorkloadRuntime\": \"<YOUR WORKLOAD RUNTIME>\", \"InjectorId\": \"<YOUR INJECTOR ID>\", \"FaultType\": \"503\", \"FaultRate\": \"0.5\", \"LatencyMs\": \"0\", \"Rules\": \"\", \"DurationSeconds\": \"900\", \"AutomationAssumeRole\": \"arn:aws:iam::<YOUR AWS ACCOUNT>:role/<YOUR SSM AUTOMATION IAM ROLE NAME>\"}"
+"documentParameters": "{\"GatewayType\": \"<YOUR GATEWAY TYPE>\", \"WorkloadRuntime\": \"<YOUR WORKLOAD RUNTIME>\", \"InjectorId\": \"<YOUR INJECTOR ID>\", \"FaultType\": \"503\", \"FaultRate\": \"0.5\", \"LatencyMs\": \"0\", \"DurationSeconds\": \"900\", \"AutomationAssumeRole\": \"arn:aws:iam::<YOUR AWS ACCOUNT>:role/<YOUR SSM AUTOMATION IAM ROLE NAME>\"}"
 ```
 
-To use per-model rules through FIS, replace the empty `Rules` value with an escaped string such as:
+To use per-model rules through FIS, replace the wildcard `Rules` value with an escaped string such as:
 
 ```json
 "Rules": "[{\"model_pattern\":\"us.anthropic.*\",\"fault_type\":\"503\",\"fault_rate\":\"1.0\"},{\"model_pattern\":\"us.openai.*\",\"fault_type\":\"429\",\"fault_rate\":\"1.0\"},{\"model_pattern\":\"qwen.qwen3-*\",\"fault_type\":\"529\",\"fault_rate\":\"1.0\",\"latency_ms\":\"300\"}]"
