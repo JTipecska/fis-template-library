@@ -7,9 +7,12 @@ This repository contains a collection of AWS Fault Injection Service (FIS) exper
 Browse the experiment directories to find templates for various fault injection scenarios:
 
 - **EC2 Instance Management**: `ec2-instances-terminate/`, `ec2-spot-interruption/`, `ec2-windows-stop-iis/`
-- **Database Resilience**: `aurora-cluster-failover/`, `sap-ebs-pause-database-data/`, `database-blocking-locks`, `database-connection-limit-exhaustion`, `database-slow-query/`
+- **Database Resilience**: `aurora-cluster-failover/`, `sap-ebs-pause-database-data/`, `database-blocking-locks`, `database-connection-limit-exhaustion`, `database-slow-query/`, `database-io-exhaustion/`, `aurora-global-region-failover/`, `aurora-postgres-cluster-loadtest-failover/`, `mysql-rds-loadtest-failover/`
+- **Amazon DynamoDB**: `dynamodb-region-impairment/`, `dynamodb-traffic-blackhole-region-impairment/`
 - **SAP Systems**: `sap-ec2-instance-stop-ascs/`, `sap-ec2-instance-stop-database/`
 - **Containers (Amazon ECS and Amazon EKS)**: `ecs-fargate-az-evacuation/`, `ecs-fargate-az-impairment/`, `eks-automode-az-impairment/`
+- **Networking and Content Delivery**: `cloudfront-impairment/`, `direct-connect-resiliency/`
+- **Streaming (Amazon MSK)**: `msk-broker-reboot/`
 - **Amazon ElastiCache**: `elasticache-az-power-interruption/`, `elasticache-redis-connection-failure/`, `elasticache-redis-primary-node-failover/`, `elasticache-redis-primary-node-reboot/`, `elasticache-replication-stall/`
 - **Simple Queue Service (SQS)**: `sqs-queue-impairment/`
 - **AI Agents (Amazon Bedrock AgentCore)**: `agentcore-strands-agent-faults/`
