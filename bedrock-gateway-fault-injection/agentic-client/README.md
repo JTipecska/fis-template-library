@@ -33,6 +33,31 @@ The task definition must use the AWS FIS SSM agent setup and must not enable ECS
 
 The client creates a fresh Bedrock Runtime client for each attempt. This prevents an already-established HTTP connection from hiding a newly injected client-path fault.
 
+## Amazon Bedrock Gateway route (preview)
+
+Amazon Bedrock Gateway is in preview release and is subject to change. Use it with test data only.
+
+Set `PRIMARY_ROUTE_MODE=bedrock-gateway` to send the primary route through a gateway instead of calling `Converse` directly. A gateway serves the Anthropic Messages, OpenAI Chat Completions, and OpenAI Responses APIs and does not serve `Converse` or `InvokeModel`, so in this mode the client signs an Anthropic Messages request to:
+
+```text
+https://bedrock-runtime.<PRIMARY_REGION>.amazonaws.com/gateway/<GATEWAY_ID>/anthropic/v1/messages
+```
+
+The gateway path uses the same Bedrock Runtime hostname as a direct call. The ECS client-path latency and packet-loss templates therefore impair the gateway route without any template change. The fallback route stays a direct `Converse` call in `FALLBACK_REGION`.
+
+| Variable | Meaning |
+|---|---|
+| `PRIMARY_ROUTE_MODE` | `direct` (default) or `bedrock-gateway` |
+| `GATEWAY_ID` | Gateway ID, for example `gw_EXAMPLE1234567890abcd`; required in gateway mode |
+| `GATEWAY_MODEL` | Model name the gateway policy serves, such as an alias; required in gateway mode |
+| `MODEL_ID` | In gateway mode, the model or inference profile ID for the direct fallback route |
+
+Add `task-role-gateway-policy.json` to the task role in gateway mode. The gateway authorizes the caller on the gateway ARN and on every model the request can run on. Grant the inference profile and foundation model ARNs with the trailing wildcard shown in the policy; the gateway resolves an alias to a model ID that can differ from the dated ID that `ListInferenceProfiles` returns.
+
+The client reads the gateway response headers and logs `x-amzn-gateway-retries` and `x-amzn-gateway-provider`. A response that carries `x-amzn-gateway-refusal` is a policy decision, such as a spend limit, a rate limit, or `access_denied`. The client does not retry a policy refusal and does not fall back, because a direct fallback would bypass the control that refused the request. It publishes `GatewayPolicyRefusal` and `AgentTaskFailure` instead. Network failures, timeouts, and provider errors without that header follow the normal retry and fallback path.
+
+Gateway routing rules cannot move a request between Amazon Bedrock geographies, and gateway failover applies only to the Responses API. For a model served on the Messages API, the gateway offers same-provider retries and the cross-Region inference profile only, so client-side fallback remains the control this workload tests.
+
 ## Metrics
 
 The workload publishes metrics in the `Bedrock/FIS` namespace:

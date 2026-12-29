@@ -109,6 +109,22 @@ The included `bedrock-gateway-fault-injection-ecs-client-path-latency-template.j
 
 For a packet-loss variant, copy the client-path template and replace the action with `aws:ecs:task-network-packet-loss`, using its `lossPercent`, `duration`, `sources`, and `useEcsFaultInjectionEndpoints` parameters. For ECS port blackholing, use `aws:ecs:task-network-blackhole-port` only when the broader impact to other HTTPS destinations is intentional. For Lambda, EC2, and EKS clients, use the platform's supported FIS or application-level fault-flag mechanism; this repository does not claim that the ECS action targets those runtimes.
 
+### Clients that call Amazon Bedrock Gateway (preview)
+
+Amazon Bedrock Gateway is in preview release and is subject to change. Use it with test data only.
+
+A client that calls an Amazon Bedrock gateway uses `https://bedrock-runtime.<YOUR REGION>.amazonaws.com/gateway/<YOUR GATEWAY ID>/...`, which is the same hostname as a direct Bedrock Runtime call. The ECS client-path latency and packet-loss templates therefore impair gateway traffic with no template change. The same action also impairs any direct Bedrock Runtime call the task makes in that Region, because both use one hostname.
+
+Plan the test around what the gateway does and does not do:
+
+- A gateway serves the Anthropic Messages, OpenAI Chat Completions, and OpenAI Responses APIs. It does not serve `Converse` or `InvokeModel`, so the test client must use one of the served APIs. The `agentic-client/` workload does this when `PRIMARY_ROUTE_MODE=bedrock-gateway`.
+- Gateway routing rules cannot move a request between Amazon Bedrock geographies. Gateway failover and circuit breakers apply only to the Responses API, and a failure must arrive within 5 seconds to fail over. A model served on the Messages API gets same-provider retries and its cross-Region inference profile only.
+- A fault on the client's path to the gateway is outside the gateway's own retries and failover. Client-side timeout, retry, and fallback are what this test validates.
+- A response that carries `x-amzn-gateway-refusal` is a policy decision, such as a spend or rate limit. A client must not answer it by falling back to a direct route, because that bypasses the limit. Check this separately from the network fault.
+- Use the gateway metrics in the `AWS/Bedrock` namespace with the `GatewayId` dimension (`GatewayRequests`, `GatewayInvocationAttempts`, `GatewayRefusals`, `GatewayFailovers`) alongside the application metrics. CloudTrail records the gateway's Region, not the Region that processed the request.
+
+See the [Amazon Bedrock Gateway user guide](https://docs.aws.amazon.com/bedrock/latest/userguide/bedrock-gateway-guide.html) and its [reliability page](https://docs.aws.amazon.com/bedrock/latest/userguide/gateway-reliability.html).
+
 The direct mode is the preferred mode for validating failover on an unchanged production route. The proxy mode below remains useful for deterministic HTTP status, retry, and error-envelope tests, but it requires temporary provider/upstream substitution and therefore does not test an untouched direct gateway-to-Bedrock connection.
 
 ## Game-day measurements and Bedrock readiness

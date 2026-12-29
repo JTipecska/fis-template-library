@@ -1,0 +1,24 @@
+{
+    "Version": "2012-10-17",
+    "Statement": [
+        {
+            "Sid": "UseTheGateway",
+            "Effect": "Allow",
+            "Action": "bedrock:InvokeModel",
+            "Resource": "arn:aws:bedrock:<PRIMARY REGION>:<YOUR AWS ACCOUNT>:gateway/<YOUR GATEWAY ID>"
+        },
+        {
+            "Sid": "RunTheGatewayAndFallbackModel",
+            "Effect": "Allow",
+            "Action": [
+                "bedrock:InvokeModel",
+                "bedrock:InvokeModelWithResponseStream"
+            ],
+            "Resource": [
+                "arn:aws:bedrock:<PRIMARY REGION>:<YOUR AWS ACCOUNT>:inference-profile/<YOUR INFERENCE PROFILE GEOGRAPHY>.<FOUNDATION MODEL ID>*",
+                "arn:aws:bedrock:<FALLBACK REGION>:<YOUR AWS ACCOUNT>:inference-profile/<YOUR INFERENCE PROFILE GEOGRAPHY>.<FOUNDATION MODEL ID>*",
+                "arn:aws:bedrock:*::foundation-model/<FOUNDATION MODEL ID>*"
+            ]
+        }
+    ]
+}
